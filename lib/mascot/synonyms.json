@@ -1,0 +1,292 @@
+{
+  "categories": {
+    "pizza": [
+      "pizza",
+      "pija",
+      "pijja",
+      "पिज़्ज़ा",
+      "पिज्जा",
+      "पिजा",
+      "cheese pizza",
+      "pie"
+    ],
+    "burger": [
+      "burger",
+      "bargar",
+      "बर्गर",
+      "बरगर",
+      "tikki burger",
+      "aloo tikki"
+    ],
+    "pasta": [
+      "pasta",
+      "पास्ता",
+      "macaroni",
+      "penne",
+      "white sauce",
+      "red sauce",
+      "pink sauce"
+    ],
+    "beverages": [
+      "drink",
+      "cold drink",
+      "coldrink",
+      "cold drinks",
+      "thanda",
+      "ठंडा",
+      "कोल्ड ड्रिंक",
+      "shake",
+      "thick shake",
+      "coffee",
+      "cold coffee",
+      "coke",
+      "pepsi",
+      "mojito",
+      "mocktail",
+      "चाय",
+      "कॉफ़ी"
+    ],
+    "sides": [
+      "sides",
+      "fries",
+      "french fries",
+      "peri peri fries",
+      "garlic bread",
+      "ब्रेड",
+      "फ्राइज़",
+      "starter",
+      "snacks",
+      "momo",
+      "momos",
+      "मोमोज़"
+    ],
+    "desserts": [
+      "dessert",
+      "sweet",
+      "meetha",
+      "मीठा",
+      "cake",
+      "choco lava",
+      "brownie",
+      "ice cream"
+    ],
+    "combos": [
+      "combo",
+      "meal",
+      "offer",
+      "कॉम्बो",
+      "डील",
+      "family pack"
+    ]
+  },
+  "dietary": {
+    "veg": [
+      "veg",
+      "vegetarian",
+      "pure veg",
+      "वेज",
+      "शाकाहारी",
+      "बिना चिकन"
+    ],
+    "nonveg": [
+      "non veg",
+      "non-veg",
+      "nonveg",
+      "chicken",
+      "नॉन वेज",
+      "चिकन"
+    ]
+  },
+  "modifiers": {
+    "spicy": [
+      "tikha",
+      "teekha",
+      "spicy",
+      "chatpata",
+      "hot",
+      "तीखा",
+      "चटपटा",
+      "स्पाइसी",
+      "मिर्च वाला"
+    ],
+    "mild": [
+      "less spicy",
+      "kam tikha",
+      "mild",
+      "normal",
+      "कम तीखा",
+      "बच्चों के लिए"
+    ],
+    "no_onion": [
+      "no onion",
+      "bina pyaz",
+      "without onion",
+      "बिना प्याज",
+      "जैन"
+    ]
+  },
+  "variants": {
+    "regular": [
+      "regular",
+      "small",
+      "chota",
+      "chhota",
+      "chota wala",
+      "chhota wala",
+      "single",
+      "छोटा",
+      "छोटा वाला",
+      "रेगुलर",
+      "स्मॉल",
+      "एक बंदे का"
+    ],
+    "medium": [
+      "medium",
+      "mid",
+      "beech wala",
+      "बीच वाला",
+      "मीडियम",
+      "दो लोगों का"
+    ],
+    "large": [
+      "large",
+      "big",
+      "bada",
+      "bada wala",
+      "family",
+      "बड़ा",
+      "बड़ा वाला",
+      "लार्ज",
+      "फैमिली साइज"
+    ],
+    "double_patty": [
+      "double",
+      "double patty",
+      "डबल",
+      "दो टिक्की"
+    ]
+  },
+  "addons": {
+    "extra_cheese": [
+      "extra cheese",
+      "cheese",
+      "cheesy",
+      "zyada cheese",
+      "jyada cheese",
+      "ज्यादा चीज़",
+      "चीज़ डाल दो",
+      "cheese daal do",
+      "एक्स्ट्रा चीज़"
+    ],
+    "jalapeno": [
+      "jalapeno",
+      "jalapeños",
+      "जालपिनो",
+      "हरी मिर्च"
+    ],
+    "olives": [
+      "olive",
+      "olives",
+      "black olive",
+      "ऑलिव"
+    ],
+    "fries_addon": [
+      "fries add",
+      "saath mein fries",
+      "फ्राइज़ भी डाल दो"
+    ],
+    "dip": [
+      "dip",
+      "cheesy dip",
+      "mayo",
+      "डिप",
+      "चटनी",
+      "सॉस"
+    ]
+  },
+  "orderType": {
+    "DINE_IN": [
+      "dine in",
+      "dine-in",
+      "yahi khana hai",
+      "cafe mein",
+      "table pe",
+      "यहीं खाना है",
+      "डाइन इन"
+    ],
+    "PICKUP": [
+      "pickup",
+      "pick up",
+      "takeaway",
+      "take away",
+      "pack kar do",
+      "le jana hai",
+      "पैक कर दो",
+      "टेकअवे",
+      "ले जाऊंगा"
+    ],
+    "DELIVERY": [
+      "delivery",
+      "home delivery",
+      "ghar bhej do",
+      "bhej dena",
+      "डिलीवरी",
+      "घर भेज दो"
+    ]
+  },
+  "intents": {
+    "confirm": [
+      "haan",
+      "ha",
+      "hanji",
+      "yes",
+      "ok",
+      "okay",
+      "confirm",
+      "sahi hai",
+      "bhej do",
+      "done",
+      "हाँ",
+      "हांजी",
+      "सही है",
+      "कन्फ़र्म",
+      "ठीक है",
+      "ऑर्डर कर दो"
+    ],
+    "cancel": [
+      "nahi",
+      "no",
+      "cancel",
+      "rehne do",
+      "mat karo",
+      "नहीं",
+      "कैंसल",
+      "रहने दो"
+    ],
+    "checkout": [
+      "checkout",
+      "bill",
+      "bas itna hi",
+      "ho gaya",
+      "order kar do",
+      "पेमेंट",
+      "बिल",
+      "बस इतना ही",
+      "चेकआउट"
+    ]
+  },
+  "commonDishMishearings": {
+    "margrita": "Margherita",
+    "margarita": "Margherita",
+    "marketa": "Margherita",
+    "margareta": "Margherita",
+    "farm house": "Farmhouse",
+    "paneer teeka": "Paneer Tikka",
+    "panir": "Paneer",
+    "panner": "Paneer",
+    "choco lawa": "Choco Lava",
+    "pepy paneer": "Peppy Paneer",
+    "peppy panir": "Peppy Paneer",
+    "garlik bread": "Garlic Bread"
+  }
+}

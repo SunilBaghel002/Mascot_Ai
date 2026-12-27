@@ -1,0 +1,54 @@
+import { NextRequest, NextResponse } from "next/server";
+import { checkRateLimit, getClientIp } from "@/lib/mascot/guards";
+import { getLiveMenuContext } from "@/lib/mascot/menuContext";
+
+export const dynamic = "force-dynamic";
+
+export async function GET(request: NextRequest) {
+  const ip = getClientIp(request.headers);
+  const rateLimit = checkRateLimit(ip, {
+    bucket: "mascot-menu-context",
+    windowMs: 60_000,
+    maxRequests: 60,
+  });
+
+  if (!rateLimit.allowed) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil(rateLimit.retryAfterMs / 1000)
+    );
+    return NextResponse.json(
+      {
+        errorCode: "GEMINI_RATE_LIMITED",
+        message: "Too many menu requests. Please try again shortly.",
+      },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(retryAfterSeconds),
+        },
+      }
+    );
+  }
+
+  try {
+    const menuContext = await getLiveMenuContext();
+
+    return NextResponse.json(menuContext, {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, s-maxage=60, stale-while-revalidate=30",
+        "X-Menu-Cache-At": menuContext.cachedAt,
+      },
+    });
+  } catch (error) {
+    console.error("[Mascot MenuContext] Failed to load live menu:", error instanceof Error ? error.message : "Unknown error");
+    return NextResponse.json(
+      {
+        errorCode: "NETWORK_ERROR",
+        message: "Unable to load live menu context right now.",
+      },
+      { status: 500 }
+    );
+  }
+}
