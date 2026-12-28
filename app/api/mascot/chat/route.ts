@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   checkAndRecordSessionTurn,
   checkRateLimit,
+  computeCartHash,
   getClientIp,
+  issueConfirmationToken,
 } from "@/lib/mascot/guards";
 import {
   GeminiChatError,
@@ -21,6 +23,7 @@ import {
   setSessionMachineState,
 } from "@/lib/mascot/stateMachine";
 import { detectPromptInjection, logMascotTelemetry } from "@/lib/mascot/toolValidator";
+import { logMascotEvent } from "@/lib/mascot/telemetry";
 import type { MascotChatResponse } from "@/types/mascot";
 
 export const dynamic = "force-dynamic";
@@ -88,16 +91,33 @@ export async function POST(request: NextRequest) {
   }
 
   const chatRequest = parsed.data;
+  const cartItemCount = chatRequest.cartSnapshot.reduce(
+    (sum, item) => sum + item.quantity,
+    0
+  );
+  const cartTotal = Math.round(
+    chatRequest.cartSnapshot.reduce((sum, item) => sum + item.totalPrice, 0) * 100
+  ) / 100;
 
   // 3. Session Turn Limit (max 25 turns per sessionId)
   const sessionStatus = checkAndRecordSessionTurn(chatRequest.sessionId);
   if (!sessionStatus.allowed) {
+    const latencyMs = Date.now() - startedAt;
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      errorCode: "SESSION_LIMIT_REACHED",
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
     return NextResponse.json(
       {
         errorCode: "SESSION_LIMIT_REACHED",
         message:
           "इस सेशन की सीमा पूरी हो गई है। कृपया चेकआउट बटन दबाएं या नया सेशन शुरू करें।",
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
       },
       { status: 429 }
     );
@@ -106,6 +126,7 @@ export async function POST(request: NextRequest) {
   // 4. Short-circuit empty/garbled transcript without wasting a Gemini call
   const meaningful = chatRequest.transcript.replace(/[\s\p{P}]+/gu, "");
   if (!meaningful) {
+    const latencyMs = Date.now() - startedAt;
     const emptyResponse: MascotChatResponse = {
       replyTextHindi:
         "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया। दोबारा बोलिए या नीचे बटन दबाएं।",
@@ -115,8 +136,20 @@ export async function POST(request: NextRequest) {
       toolCalls: [],
       quickChips: NOISY_FALLBACK_CHIPS,
       needsConfirmation: false,
-      latencyMs: Date.now() - startedAt,
+      latencyMs,
     };
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      transcript: chatRequest.transcript,
+      toolCalls: [],
+      mood: emptyResponse.mood,
+      emptyTranscript: true,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
     return NextResponse.json(emptyResponse, { status: 200 });
   }
 
@@ -141,6 +174,18 @@ export async function POST(request: NextRequest) {
       needsConfirmation: false,
       latencyMs,
     };
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      transcript: chatRequest.transcript,
+      toolCalls: [],
+      validationErrors: ["PROMPT_INJECTION_DETECTED"],
+      mood: refusal.mood,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
     return NextResponse.json(refusal, { status: 200 });
   }
 
@@ -163,6 +208,17 @@ export async function POST(request: NextRequest) {
       needsConfirmation: false,
       latencyMs,
     };
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      transcript: chatRequest.transcript,
+      toolCalls: [],
+      mood: paymentResponse.mood,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
     return NextResponse.json(paymentResponse, {
       status: 200,
       headers: { "X-Mascot-Rules-Applied": "rule6_payment_honesty" },
@@ -188,6 +244,7 @@ export async function POST(request: NextRequest) {
     const rawResponse = await runMascotChatTurn({
       request: effectiveRequest,
       menuContext,
+      currentState: machineRecord.state,
     });
 
     const transition = evaluateStateTransition({
@@ -216,12 +273,37 @@ export async function POST(request: NextRequest) {
       preferredPayment: transition.preferredPayment,
     });
 
+    const issuedToken =
+      transition.nextState === "FINAL_SUMMARY"
+        ? issueConfirmationToken(
+            chatRequest.sessionId,
+            computeCartHash(chatRequest.cartSnapshot)
+          )
+        : undefined;
+
+    const totalChatMs = Date.now() - startedAt;
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      stateBefore: transition.previousState,
+      stateAfter: transition.nextState,
+      transcript: chatRequest.transcript,
+      toolCalls: ruleResult.response.toolCalls,
+      validationErrors: ruleResult.rulesApplied,
+      mood: ruleResult.response.mood,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: totalChatMs, totalMs: totalChatMs },
+    });
+
     return NextResponse.json(ruleResult.response, {
       status: 200,
       headers: {
         "X-Mascot-State": transition.nextState,
         "X-Mascot-Prev-State": transition.previousState,
         "X-Mascot-Has-Seen-Summary": String(transition.hasSeenSummary),
+        ...(issuedToken ? { "X-Mascot-Confirmation-Token": issuedToken } : {}),
         ...(transition.preferredPayment
           ? { "X-Mascot-Payment-Method": transition.preferredPayment }
           : {}),
@@ -232,6 +314,16 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     if (error instanceof GeminiChatError) {
+      const latencyMs = Date.now() - startedAt;
+      logMascotEvent({
+        eventType: "chat_turn",
+        sessionId: chatRequest.sessionId,
+        turnNumber: sessionStatus.turnsUsed,
+        errorCode: error.errorCode,
+        cartItemCount,
+        cartTotal,
+        latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+      });
       console.error(
         `[Mascot Chat] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
@@ -239,12 +331,22 @@ export async function POST(request: NextRequest) {
         {
           errorCode: error.errorCode,
           message: error.message,
-          latencyMs: Date.now() - startedAt,
+          latencyMs,
         },
         { status: error.httpStatus }
       );
     }
 
+    const latencyMs = Date.now() - startedAt;
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      errorCode: "NETWORK_ERROR",
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
     console.error(
       "[Mascot Chat] Unexpected error:",
       error instanceof Error ? error.message : "Unknown error"
@@ -253,7 +355,7 @@ export async function POST(request: NextRequest) {
       {
         errorCode: "NETWORK_ERROR",
         message: "Unable to process chat turn right now.",
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
       },
       { status: 500 }
     );

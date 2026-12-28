@@ -112,6 +112,59 @@ export function detectPromptInjection(transcript: string): boolean {
 }
 
 /**
+ * Finds a live add-on across all available menu items (by UUID or name match).
+ */
+export function findLiveAddOn(
+  menuContext: LiveMenuContext,
+  idOrName: string
+): { addOn: MenuContextItem["addOns"][number]; supportedItemNames: string[] } | null {
+  const needle = idOrName.trim().toLowerCase();
+  if (!needle) return null;
+
+  let matched: MenuContextItem["addOns"][number] | null = null;
+  const supported = new Set<string>();
+
+  for (const item of menuContext.items) {
+    for (const ao of item.addOns) {
+      if (
+        ao.id === idOrName ||
+        ao.name.toLowerCase() === needle ||
+        (needle.length >= 4 && ao.name.toLowerCase().includes(needle))
+      ) {
+        if (!matched) matched = ao;
+        supported.add(item.name);
+      }
+    }
+  }
+
+  if (!matched) return null;
+  return { addOn: matched, supportedItemNames: [...supported] };
+}
+
+/**
+ * Detects pure availability / inquiry questions (e.g., "cheesy dip nahi hai kya?",
+ * "coke available hai?", "pizza milega?") so the agent NEVER accidentally adds items
+ * to the cart just because a customer asked a question!
+ */
+export function isAvailabilityQuestion(transcript: string): boolean {
+  const lower = transcript.trim().toLowerCase();
+  if (!lower) return false;
+
+  // Explicit ordering commands override question detection
+  if (
+    /(add\s*kar|daal\s*do|dal\s*do|de\s*do|laga\s*do|bhej\s*do|order\s*kar|jod\s*do|pack\s*kar|ले\s*लूंगा|दे\s*दो|डाल\s*दो|लगा\s*दो|ऐड\s*कर|जोड़\s*दो|ऑर्डर\s*कर)/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+
+  return /(nahi\s+hai|nhi\s+hai|hai\s+kya|kya\s+.*\s+hai|available|milega|milegi|mil\s+sakt|kitne\s+ka|price\s+kya|नहीं\s+है|है\s+क्या|उपलब्ध\s+है|मिलेगा|मिलेगी|कितने\s+का|\?$)/i.test(
+    lower
+  );
+}
+
+/**
  * Masks Indian mobile numbers before logging telemetry so PII never hits logs.
  */
 export function maskPhoneForLogs(value: string): string {
@@ -316,7 +369,61 @@ export function validateAndSanitizeToolCalls(params: {
       case "addToCart": {
         const menuItemId = typeof args.menuItemId === "string" ? args.menuItemId : "";
         const item = itemById.get(menuItemId);
+
+        // Guard 1: NEVER add items to cart on a pure availability/inquiry question!
+        if (isAvailabilityQuestion(transcript)) {
+          validationErrors.push("BLOCKED_ADD_ON_QUESTION");
+          const requestedName =
+            typeof args.itemName === "string" && args.itemName.trim()
+              ? args.itemName.trim()
+              : transcript;
+          const addOnHit = findLiveAddOn(menuContext, menuItemId) ?? findLiveAddOn(menuContext, transcript);
+          if (addOnHit) {
+            const itemsList = addOnHit.supportedItemNames.slice(0, 2).join(" / ");
+            replyOverrideHindi = `हाँ जी, ${addOnHit.addOn.name} (₹${addOnHit.addOn.price}) बिल्कुल उपलब्ध है! ये एक add-on है — क्या इसे ${itemsList} के साथ जोड़ दूँ?`;
+            replyOverrideDisplay = replyOverrideHindi;
+            quickChipsOverride = addOnHit.supportedItemNames.slice(0, 2).map((name) => ({
+              id: `ao-with-${name.toLowerCase().replace(/\s+/g, "-")}`,
+              label: `➕ ${name} + ${addOnHit.addOn.name}`,
+              value: `${name} mein ${addOnHit.addOn.name} add kar do`,
+            }));
+          } else if (item) {
+            replyOverrideHindi = `हाँ जी, ${item.name} (₹${item.displayPrice} से शुरू) उपलब्ध है! क्या इसे कार्ट में जोड़ दूँ?`;
+            replyOverrideDisplay = replyOverrideHindi;
+            quickChipsOverride = [
+              { id: `q-add-${item.id}`, label: `➕ ${item.name} जोड़ें`, value: `Ek ${item.name} add kar do` },
+            ];
+          } else {
+            const similar = findSimilarAvailableItems(menuContext, requestedName);
+            replyOverrideHindi = `माफ़ कीजिए जी, यह अभी मेनू में उपलब्ध नहीं है। आप ${formatItemSuggestionsHindi(similar)} चुन सकते हैं!`;
+            replyOverrideDisplay = replyOverrideHindi;
+          }
+          moodOverride = "speaking";
+          break;
+        }
+
+        // Guard 2: If menuItemId is actually a LIVE ADD-ON (e.g. Cheesy Dip ₹25),
+        // explain clearly instead of falsely saying "unavailable"!
         if (!item) {
+          const addOnHit =
+            findLiveAddOn(menuContext, menuItemId) ??
+            (typeof args.itemName === "string"
+              ? findLiveAddOn(menuContext, args.itemName)
+              : null);
+          if (addOnHit) {
+            validationErrors.push(`ADDON_REQUESTED_STANDALONE:${addOnHit.addOn.name}`);
+            const itemsList = addOnHit.supportedItemNames.slice(0, 2).join(" / ");
+            replyOverrideHindi = `जी, ${addOnHit.addOn.name} (₹${addOnHit.addOn.price}) बिल्कुल उपलब्ध है, लेकिन यह एक add-on है — अलग से नहीं, बल्कि ${itemsList} के साथ जुड़ता है! किसके साथ जोड़ दूँ?`;
+            replyOverrideDisplay = replyOverrideHindi;
+            moodOverride = "speaking";
+            quickChipsOverride = addOnHit.supportedItemNames.slice(0, 2).map((name) => ({
+              id: `ao-attach-${name.toLowerCase().replace(/\s+/g, "-")}`,
+              label: `➕ ${name} + ${addOnHit.addOn.name}`,
+              value: `${name} ke saath ${addOnHit.addOn.name} add kar do`,
+            }));
+            break;
+          }
+
           validationErrors.push(`HALLUCINATED_OR_UNAVAILABLE_ITEM:${menuItemId}`);
           const similar = findSimilarAvailableItems(
             menuContext,
@@ -523,8 +630,10 @@ export function validateAndSanitizeToolCalls(params: {
       case "showOrderSummary": {
         if (cartSnapshot.length === 0) {
           validationErrors.push("EMPTY_CART_SUMMARY_BLOCKED");
-          replyOverrideHindi =
-            "आपका कार्ट अभी खाली है जी! बताइए, आप क्या ऑर्डर करना चाहेंगे — Pizza, Burger या Drinks?";
+          const catList = menuContext.categories.map((c) => c.name).join(", ");
+          replyOverrideHindi = catList
+            ? `आपका कार्ट अभी खाली है जी! बताइए, आप क्या ऑर्डर करना चाहेंगे — ${catList}?`
+            : "आपका कार्ट अभी खाली है जी! बताइए, आप क्या ऑर्डर करना चाहेंगे?";
           replyOverrideDisplay = replyOverrideHindi;
           moodOverride = "confused";
           quickChipsOverride = DEFAULT_BROWSE_CHIPS;
@@ -933,6 +1042,50 @@ function buildReplyFromToolCalls(
   }
 }
 
+function buildContextAwareFallback(request: MascotChatRequest): string {
+  const { cartSnapshot, customerContext } = request;
+  if (cartSnapshot.length === 0) {
+    return "जी, बताइए आप Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?";
+  }
+
+  const subtotal = cartSnapshot.reduce((sum, item) => sum + item.totalPrice, 0);
+  const grandTotal = subtotal + Math.round(subtotal * 0.05);
+
+  if (customerContext.hasDeliveryGps || customerContext.deliveryAddress) {
+    if (!customerContext.orderType) {
+      return `जी, आपकी लोकेशन मिल गई है! कुल ${grandTotal} रुपये (5% GST सहित) — क्या आप Delivery, Self Pickup या Dine-In चुनना चाहेंगे?`;
+    }
+    if (
+      customerContext.orderType === "DELIVERY" &&
+      (!customerContext.phone || !INDIAN_MOBILE_REGEX.test(customerContext.phone))
+    ) {
+      return "जी, आपकी लोकेशन सेव हो गई है! अब कृपया अपना नाम और 10 अंकों का फ़ोन नंबर बता दीजिए।";
+    }
+    if (!customerContext.hasSeenSummary) {
+      const venue =
+        customerContext.orderType === "DELIVERY"
+          ? "डिलीवरी के समय"
+          : customerContext.orderType === "DINE_IN" || customerContext.orderType === "PICKUP"
+            ? "काउंटर पर"
+            : "ऑर्डर के समय";
+      return `जी, आपकी लोकेशन और डिटेल्स तैयार हैं (कुल ${grandTotal} रुपये, 5% GST सहित)। ${venue} आप Cash देंगे या UPI?`;
+    }
+  }
+
+  if (!customerContext.orderType) {
+    return `जी, आपके कार्ट में ${cartSnapshot.length} आइटम हैं (कुल ${grandTotal} रुपये, 5% GST सहित)। ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?`;
+  }
+
+  if (
+    (customerContext.orderType === "PICKUP" || customerContext.orderType === "DELIVERY") &&
+    (!customerContext.phone || !INDIAN_MOBILE_REGEX.test(customerContext.phone))
+  ) {
+    return `जी, ${customerContext.orderType === "PICKUP" ? "Self Pickup" : "Delivery"} के लिए कृपया अपना नाम और 10 अंकों का फ़ोन नंबर बता दीजिए।`;
+  }
+
+  return `जी, आपके कार्ट में ${cartSnapshot.length} आइटम हैं (कुल ${grandTotal} रुपये)। कुछ और जोड़ना चाहेंगे या ऑर्डर कन्फ़र्म करें?`;
+}
+
 export function finalizeChatResponse(params: {
   rawReplyText: string;
   validation: ValidationOutcome;
@@ -941,8 +1094,7 @@ export function finalizeChatResponse(params: {
   menuContext?: LiveMenuContext;
 }): MascotChatResponse {
   const { rawReplyText, validation, request, latencyMs, menuContext } = params;
-  const fallbackReply =
-    "जी, बताइए आप Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?";
+  const fallbackReply = buildContextAwareFallback(request);
 
   const cleanedLlmText = extractPlainReplyText(rawReplyText);
   const toolDerivedReply = buildReplyFromToolCalls(validation.toolCalls, menuContext);

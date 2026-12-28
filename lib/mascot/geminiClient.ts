@@ -347,6 +347,7 @@ function mapGeminiError(error: unknown, timedOut: boolean): GeminiChatError {
 export async function runMascotChatTurn(params: {
   request: MascotChatRequest;
   menuContext: LiveMenuContext;
+  currentState?: string;
   generateFn?: LlmGenerateFn;
   timeoutMs?: number;
 }): Promise<MascotChatResponse> {
@@ -356,7 +357,8 @@ export async function runMascotChatTurn(params: {
   const systemInstruction = buildSystemInstruction(
     menuContext,
     request.customerContext,
-    request.cartSnapshot
+    request.cartSnapshot,
+    { currentState: params.currentState }
   );
   const contents = buildGeminiContents(request);
 

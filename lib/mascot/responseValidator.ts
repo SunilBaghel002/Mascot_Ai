@@ -56,15 +56,18 @@ export function enforceShortReply(text: string, maxSentences = 2, maxChars = 260
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return { text: "", trimmed: false };
 
-  // Split on sentence terminators while avoiding decimals (e.g. 449.50)
-  const parts = clean.match(/[^।!?]+(?:[।!?]|$)|\.(?!\d)/g) ?? [clean];
-  // Re-split safely on Hindi danda, ?, !, or period followed by whitespace/end
-  const sentences = clean
-    .split(/(?<=[।!?])\s+|(?<=\.)\s+(?=\S)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  // Protect common abbreviations (incl., e.g., i.e., rs., approx., vs., mr., ms., dr., no.)
+  // and decimal numbers from false sentence splits!
+  const protectedText = clean
+    .replace(/\b(incl|e\.g|i\.e|rs|approx|vs|mr|mrs|ms|dr|no|govt)\./gi, (m) =>
+      m.replace(/\./g, "\u0000")
+    )
+    .replace(/(\d)\.(\d)/g, "$1\u0000$2");
 
-  void parts;
+  const sentences = protectedText
+    .split(/(?<=[।!?])\s+|(?<=\.)\s+(?=\S)/)
+    .map((s) => s.replace(/\u0000/g, ".").trim())
+    .filter(Boolean);
 
   let result =
     sentences.length > maxSentences
