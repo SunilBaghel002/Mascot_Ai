@@ -234,16 +234,30 @@ export function evaluateTurnAssertions(
       expectedAddOnsTotal += liveAddOn.price * chosenAddOn.quantity;
     }
 
-    const expectedUnit = Math.round((expectedBase + expectedAddOnsTotal) * 100) / 100;
+    // authoritativeUnitPrice is the base variant unit price (cart adds addOnsTotal separately to prevent double-counting!)
+    const expectedUnit = Math.round(expectedBase * 100) / 100;
     const actualUnit = Math.round(call.args.authoritativeUnitPrice * 100) / 100;
     if (Math.abs(expectedUnit - actualUnit) > 0.01) {
       addFailure(
         "hard_gate:price_integrity",
-        `authoritativeUnitPrice mismatch for ${item.name}: expected ₹${expectedUnit}, got ₹${actualUnit}`,
+        `authoritativeUnitPrice mismatch for ${item.name}: expected ₹${expectedUnit} (base before add-ons ₹${expectedAddOnsTotal}), got ₹${actualUnit}`,
         "price_integrity",
         expectedUnit,
         actualUnit
       );
+    }
+    // Also verify each attached add-on price matches live DB priceOverride ?? basePrice
+    for (const chosenAddOn of call.args.addOns ?? []) {
+      const liveAddOn = allowedAddOns.find((ao) => ao.id === chosenAddOn.id);
+      if (liveAddOn && Math.abs(liveAddOn.price - chosenAddOn.price) > 0.01) {
+        addFailure(
+          "hard_gate:price_integrity",
+          `addOn price mismatch for ${chosenAddOn.name}: expected ₹${liveAddOn.price}, got ₹${chosenAddOn.price}`,
+          "price_integrity",
+          liveAddOn.price,
+          chosenAddOn.price
+        );
+      }
     }
   }
 

@@ -108,31 +108,68 @@ export function buildISTGreetingReply(
   };
 }
 
+export const MAX_TTS_CACHE_ENTRIES = 64;
+
+/**
+ * Static deterministic replies eligible for zero-cost TTS caching alongside the 6 IST greetings.
+ */
+export const STATIC_FAST_PATH_TTS_PHRASES = [
+  "अभी वेबसाइट पर ऑनलाइन पेमेंट नहीं है — आप काउंटर पर (या डिलीवरी पर) Cash या UPI से पे कर सकते हैं।",
+  "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।",
+  "जी, ये रहे हमारे पिज़्ज़ा! कौन सा चुनना चाहेंगे?",
+  "जी, ये रहे हमारे बर्गर! कौन सा लेना चाहेंगे?",
+  "जी, ये रहे हमारे ठंडे ड्रिंक्स! कौन सा जोड़ें?",
+  "जी, Dine-In सेट है! क्या आपका नाम बता सकते हैं?",
+  "जी, Self Pickup सेट है! कृपया बॉक्स में अपना नंबर डालिए।",
+  "जी, Home Delivery सेट है! कृपया अपना नंबर और लोकेशन डालिए।",
+  "जी, ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?",
+] as const;
+
 const normalizedGreetingSet = new Set<string>(
   STANDARD_GREETINGS.map((text) => sanitizeTextForTTS(text).toLowerCase())
 );
 
+const normalizedStaticFastPathSet = new Set<string>(
+  STATIC_FAST_PATH_TTS_PHRASES.map((text) => sanitizeTextForTTS(text).toLowerCase())
+);
+
 const greetingCacheStore = new Map<string, CachedGreetingClip>();
 
-function buildCacheKey(
+export function buildTtsCacheKey(
   sanitizedText: string,
   speaker: string,
-  pace: number
+  pace: number,
+  pitch = 0,
+  sampleRate = 16000,
+  codec = "mp3"
 ): string {
-  return `${sanitizedText.toLowerCase()}::${speaker.trim().toLowerCase()}::${pace.toFixed(2)}`;
+  return `${speaker.trim().toLowerCase()}:p${pitch.toFixed(2)}:${sampleRate}:${codec}:${pace.toFixed(2)}:${sanitizedText.toLowerCase()}`;
 }
 
 export function isStandardGreeting(sanitizedText: string): boolean {
   return normalizedGreetingSet.has(sanitizedText.trim().toLowerCase());
 }
 
+export function isCacheableStaticTts(sanitizedText: string): boolean {
+  const key = sanitizedText.trim().toLowerCase();
+  return normalizedGreetingSet.has(key) || normalizedStaticFastPathSet.has(key);
+}
+
 export function getCachedGreeting(
   sanitizedText: string,
   speaker: string,
-  pace: number
+  pace: number,
+  pitch = 0,
+  sampleRate = 16000,
+  codec = "mp3"
 ): CachedGreetingClip | null {
-  const key = buildCacheKey(sanitizedText, speaker, pace);
-  return greetingCacheStore.get(key) ?? null;
+  const key = buildTtsCacheKey(sanitizedText, speaker, pace, pitch, sampleRate, codec);
+  const hit = greetingCacheStore.get(key);
+  if (!hit) return null;
+  // Refresh LRU recency
+  greetingCacheStore.delete(key);
+  greetingCacheStore.set(key, hit);
+  return hit;
 }
 
 export function setCachedGreeting(
@@ -140,9 +177,18 @@ export function setCachedGreeting(
   speaker: string,
   pace: number,
   audioBuffer: Buffer,
-  contentType: string
+  contentType: string,
+  pitch = 0,
+  sampleRate = 16000,
+  codec = "mp3"
 ): void {
-  const key = buildCacheKey(sanitizedText, speaker, pace);
+  const key = buildTtsCacheKey(sanitizedText, speaker, pace, pitch, sampleRate, codec);
+  if (greetingCacheStore.has(key)) {
+    greetingCacheStore.delete(key);
+  } else if (greetingCacheStore.size >= MAX_TTS_CACHE_ENTRIES) {
+    const oldestKey = greetingCacheStore.keys().next().value;
+    if (oldestKey) greetingCacheStore.delete(oldestKey);
+  }
   greetingCacheStore.set(key, {
     audioBuffer,
     contentType,

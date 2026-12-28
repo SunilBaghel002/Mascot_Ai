@@ -20,8 +20,16 @@ import {
   AudioLines,
   HelpCircle,
   WifiOff,
+  Phone,
+  User,
+  X,
+  Pencil,
   type LucideIcon,
 } from "lucide-react";
+import {
+  normalizeHindiPhoneNumber,
+  splitTextForPipelinedTTS,
+} from "@/lib/mascot/normalizer";
 import type {
   MascotCartItemSnapshot,
   MascotChatResponse,
@@ -32,13 +40,24 @@ import type {
   MascotToolCall,
 } from "@/types/mascot";
 
+interface TurnLatencies {
+  vadStopMs?: number;
+  sttMs?: number;
+  chatMs?: number;
+  ttsFirstAudioMs?: number;
+  ttsTotalMs?: number;
+  fastPathHit?: boolean;
+  ttsCacheHit?: boolean;
+  totalPerceivedMs?: number;
+}
+
 interface LogMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   mood?: MascotMood;
   toolCalls?: MascotToolCall[];
-  latencies?: { sttMs?: number; chatMs?: number; ttsMs?: number };
+  latencies?: TurnLatencies;
 }
 
 interface MoodVisual {
@@ -135,11 +154,37 @@ const MOOD_VISUALS: Record<MascotMood, MoodVisual> = {
   },
 };
 
-const VAD_SPEECH_THRESHOLD = 0.024;
-const VAD_SILENCE_STOP_MS = 1250;
-const VAD_MIN_SPEECH_MS = 380;
+const VAD_SPEECH_THRESHOLD = 0.045; // Ignores laptop fans, clicks, faint background/Meet bleed
+const VAD_TRIGGER_FRAMES = 4; // Require sustained speech before starting recorder
+const VAD_MIN_VOICED_FRAMES = 6; // Drop tiny coughs/bumps before calling STT
+const VAD_POST_TTS_COOLDOWN_MS = 650; // Prevent speaker echo from re-triggering mic
+const DEFAULT_VAD_SILENCE_STOP_MS = 1100; // Natural mid-sentence pause tolerance (tunable in dock)
+const VAD_SHORT_UTT_GRACE_MS = 600; // Extra grace on short openers ("हमें...") so speech isn't cut off
+const VAD_MIN_SPEECH_MS = 450;
 const VAD_MAX_UTTERANCE_MS = 18_000;
+const SPEECH_AUDIO_BITRATE = 32_000; // Smaller fast-uploading mobile speech clips
 const VISUALIZER_BAR_COUNT = 12;
+
+interface VoicePresetOption {
+  id: string;
+  label: string;
+  pitch: number;
+  pace: number;
+}
+
+const VOICE_PRESETS: VoicePresetOption[] = [
+  { id: "shalini_enhi_companion", label: "Shalini · Locked (p0 · 16kHz)", pitch: 0, pace: 1.0 },
+];
+
+type CustomerModalField = "name" | "phone" | "address" | "gps";
+
+interface ChatContextOverrides {
+  name?: string;
+  phone?: string;
+  deliveryAddress?: string;
+  hasDeliveryGps?: boolean;
+  orderType?: MascotOrderType;
+}
 
 function pickRecorderMimeType(): string | undefined {
   if (typeof MediaRecorder === "undefined") return undefined;
@@ -228,9 +273,26 @@ export default function MascotAgentTestPage() {
   const [audioLevel, setAudioLevel] = useState(0);
   const [statusLabel, setStatusLabel] = useState("Ready — tap Live Voice once or type");
   const [autoSpeak, setAutoSpeak] = useState(true);
+  const [vadSilenceMs, setVadSilenceMs] = useState(DEFAULT_VAD_SILENCE_STOP_MS);
+  const [voiceSpeaker] = useState("shalini_enhi_companion");
+  const [voicePitch] = useState(0);
+  const [voicePace] = useState(1.0);
   const [activeFilter, setActiveFilter] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showTools, setShowTools] = useState(true);
+
+  // Quick Customer Details Pop-up Modal (Voice + Typing)
+  const [isCustomerModalOpen, setIsCustomerModalOpen] = useState(false);
+  const [modalFields, setModalFields] = useState<CustomerModalField[]>(["name", "phone"]);
+  const [modalName, setModalName] = useState("");
+  const [modalPhone, setModalPhone] = useState("");
+  const [modalAddress, setModalAddress] = useState("");
+  const [modalOrderType, setModalOrderType] = useState<MascotOrderType>("PICKUP");
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [modalRecordingField, setModalRecordingField] = useState<"name" | "phone" | "address" | null>(null);
+  const modalRecorderRef = useRef<MediaRecorder | null>(null);
+  const modalStreamRef = useRef<MediaStream | null>(null);
+  const modalPhoneInputRef = useRef<HTMLInputElement | null>(null);
 
   // Refs for fresh state inside async VAD & audio callbacks
   const liveVoiceRef = useRef(false);
@@ -245,6 +307,12 @@ export default function MascotAgentTestPage() {
   const speechStartedAtRef = useRef<number | null>(null);
   const lastVoiceAtRef = useRef<number>(0);
   const isRecordingUtteranceRef = useRef(false);
+  const triggerFramesRef = useRef(0);
+  const voicedFramesRef = useRef(0);
+  const ttsEndedAtRef = useRef<number>(0);
+  const isCustomerModalOpenRef = useRef(false);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const vadSilenceMsRef = useRef(DEFAULT_VAD_SILENCE_STOP_MS);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -261,6 +329,9 @@ export default function MascotAgentTestPage() {
     orderType: undefined as MascotOrderType | undefined,
     hasSeenSummary: false,
     autoSpeak: true,
+    voiceSpeaker: "shalini_enhi_companion",
+    voicePitch: 0,
+    voicePace: 1.0,
   });
 
   useEffect(() => {
@@ -275,6 +346,9 @@ export default function MascotAgentTestPage() {
       orderType,
       hasSeenSummary,
       autoSpeak,
+      voiceSpeaker,
+      voicePitch,
+      voicePace,
     };
   }, [
     sessionId,
@@ -287,7 +361,31 @@ export default function MascotAgentTestPage() {
     orderType,
     hasSeenSummary,
     autoSpeak,
+    voiceSpeaker,
+    voicePitch,
+    voicePace,
   ]);
+
+  useEffect(() => {
+    isCustomerModalOpenRef.current = isCustomerModalOpen;
+  }, [isCustomerModalOpen]);
+
+  useEffect(() => {
+    vadSilenceMsRef.current = vadSilenceMs;
+  }, [vadSilenceMs]);
+
+  // Locked to Shalini (pitch 0, 16 kHz MP3) — ignore legacy localStorage voice overrides
+  useEffect(() => {
+    try {
+      localStorage.removeItem("mascot_tts_speaker");
+      localStorage.removeItem("mascot_tts_pitch");
+      localStorage.removeItem("mascot_tts_speaker_v2");
+      localStorage.removeItem("mascot_tts_pitch_v2");
+      localStorage.removeItem("mascot_tts_pace_v2");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   useEffect(() => {
     setSessionId(`dev-${Date.now()}`);
@@ -358,6 +456,10 @@ export default function MascotAgentTestPage() {
     audioCtxRef.current?.close().catch(() => {});
     audioCtxRef.current = null;
     analyserRef.current = null;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     if (audioRef.current) {
       audioRef.current.pause();
     }
@@ -539,27 +641,40 @@ export default function MascotAgentTestPage() {
     [detectUserLocation]
   );
 
-  const playTtsAndWait = useCallback(async (text: string): Promise<number | undefined> => {
-    if (!stateSnapshotRef.current.autoSpeak || !text.trim()) return undefined;
-    const t0 = performance.now();
-    const res = await fetch("/api/mascot/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || `TTS failed (${res.status})`);
-    }
-    const blob = await res.blob();
-    const ttsMs = Math.round(performance.now() - t0);
+  const fetchTtsChunk = useCallback(
+    async (
+      chunkText: string,
+      signal: AbortSignal
+    ): Promise<{ blob: Blob; cacheHit: boolean; ms: number }> => {
+      const t0 = performance.now();
+      const res = await fetch("/api/mascot/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify({
+          text: chunkText,
+          speaker: stateSnapshotRef.current.voiceSpeaker,
+          pitch: stateSnapshotRef.current.voicePitch,
+          pace: stateSnapshotRef.current.voicePace,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.message || `TTS failed (${res.status})`);
+      }
+      const cacheHit = res.headers.get("x-mascot-cache") === "HIT";
+      const blob = await res.blob();
+      return { blob, cacheHit, ms: Math.round(performance.now() - t0) };
+    },
+    []
+  );
+
+  const playBlobAndWait = useCallback(async (blob: Blob, signal: AbortSignal): Promise<void> => {
+    const audioEl = audioRef.current;
+    if (!audioEl || signal.aborted) return;
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     const url = URL.createObjectURL(blob);
     audioUrlRef.current = url;
-
-    const audioEl = audioRef.current;
-    if (!audioEl) return ttsMs;
-
     audioEl.src = url;
     isSpeakingTtsRef.current = true;
     setMood("speaking");
@@ -568,24 +683,220 @@ export default function MascotAgentTestPage() {
         ? "Speaking... I'll listen again automatically"
         : "Speaking..."
     );
-
     await new Promise<void>((resolvePlay) => {
       const done = () => {
-        isSpeakingTtsRef.current = false;
         audioEl.removeEventListener("ended", done);
         audioEl.removeEventListener("error", done);
+        signal.removeEventListener("abort", onAbort);
         resolvePlay();
+      };
+      const onAbort = () => {
+        audioEl.pause();
+        done();
       };
       audioEl.addEventListener("ended", done);
       audioEl.addEventListener("error", done);
+      signal.addEventListener("abort", onAbort, { once: true });
       audioEl.play().catch(done);
     });
-
-    return ttsMs;
   }, []);
 
+  /**
+   * Sentence-by-sentence pipelined TTS playback:
+   * fires Sentence 1 & Sentence 2 concurrently; plays Sentence 1 the instant it arrives!
+   */
+  const playTtsAndWait = useCallback(
+    async (
+      text: string
+    ): Promise<{ ttsFirstAudioMs: number; ttsTotalMs: number; cacheHit: boolean } | undefined> => {
+      if (!stateSnapshotRef.current.autoSpeak || !text.trim()) return undefined;
+      if (ttsAbortRef.current) {
+        ttsAbortRef.current.abort();
+      }
+      const abortCtrl = new AbortController();
+      ttsAbortRef.current = abortCtrl;
+
+      const chunks = splitTextForPipelinedTTS(text);
+      if (chunks.length === 0) return undefined;
+      const tStart = performance.now();
+
+      try {
+        // Measure pure TTS API synthesis time separately from audio playback duration!
+        const chunkPromises = chunks.map((chunk) =>
+          fetchTtsChunk(chunk, abortCtrl.signal)
+        );
+        const first = await chunkPromises[0]!;
+        const ttsFirstAudioMs = Math.round(performance.now() - tStart);
+
+        // Track full synthesis time when all chunks finish downloading (excluding playback time)
+        let synthTotalMs = ttsFirstAudioMs;
+        const allSynthDone = Promise.all(chunkPromises).then((all) => {
+          synthTotalMs = Math.round(performance.now() - tStart);
+          return all;
+        });
+
+        await playBlobAndWait(first.blob, abortCtrl.signal);
+
+        let allCacheHit = first.cacheHit;
+        if (chunkPromises.length > 1 && !abortCtrl.signal.aborted) {
+          const second = await chunkPromises[1]!;
+          allCacheHit = allCacheHit && second.cacheHit;
+          if (!abortCtrl.signal.aborted) {
+            await playBlobAndWait(second.blob, abortCtrl.signal);
+          }
+        }
+        await allSynthDone.catch(() => {});
+
+        return { ttsFirstAudioMs, ttsTotalMs: synthTotalMs, cacheHit: allCacheHit };
+      } catch (err) {
+        if (abortCtrl.signal.aborted) return undefined;
+        throw err;
+      } finally {
+        isSpeakingTtsRef.current = false;
+        ttsEndedAtRef.current = Date.now();
+        triggerFramesRef.current = 0;
+        if (ttsAbortRef.current === abortCtrl) {
+          ttsAbortRef.current = null;
+        }
+      }
+    },
+    [fetchTtsChunk, playBlobAndWait]
+  );
+
+  const openCustomerDetailsModal = useCallback(
+    (fields: CustomerModalField[] = ["name", "phone"], overrideType?: MascotOrderType) => {
+      const snap = stateSnapshotRef.current;
+      setModalFields(fields);
+      setModalName(snap.customerName);
+      setModalPhone(snap.customerPhone);
+      setModalAddress(snap.deliveryAddress);
+      setModalOrderType(overrideType ?? snap.orderType ?? "PICKUP");
+      setModalError(null);
+      setIsCustomerModalOpen(true);
+      // Auto-focus phone field when opening so user can immediately type or tap mic
+      setTimeout(() => modalPhoneInputRef.current?.focus(), 80);
+    },
+    []
+  );
+
+  const stopModalMic = useCallback(() => {
+    if (modalRecorderRef.current && modalRecorderRef.current.state !== "inactive") {
+      try {
+        modalRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    modalRecorderRef.current = null;
+    modalStreamRef.current?.getTracks().forEach((t) => t.stop());
+    modalStreamRef.current = null;
+    setModalRecordingField(null);
+  }, []);
+
+  const toggleModalMic = useCallback(
+    async (field: "name" | "phone" | "address") => {
+      if (modalRecordingField === field) {
+        stopModalMic();
+        return;
+      }
+      stopModalMic();
+      // Pause background live voice while recording directly into modal field
+      if (liveVoiceRef.current) {
+        isBusyRef.current = true;
+      }
+      setModalError(null);
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        modalStreamRef.current = stream;
+        const mimeType = pickRecorderMimeType();
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        const chunks: BlobPart[] = [];
+        const startedAt = Date.now();
+        setModalRecordingField(field);
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onstop = async () => {
+          const durationMs = Date.now() - startedAt;
+          stream.getTracks().forEach((t) => t.stop());
+          modalStreamRef.current = null;
+          modalRecorderRef.current = null;
+          setModalRecordingField(null);
+
+          const actualType = recorder.mimeType || mimeType || "audio/webm";
+          const ext = actualType.includes("mp4")
+            ? "mp4"
+            : actualType.includes("ogg")
+              ? "ogg"
+              : actualType.includes("wav")
+                ? "wav"
+                : "webm";
+          const blob = new Blob(chunks, { type: actualType });
+          if (blob.size === 0 || durationMs < 250) {
+            isBusyRef.current = false;
+            return;
+          }
+
+          try {
+            const fd = new FormData();
+            fd.append("audio", blob, `modal-${field}.${ext}`);
+            fd.append("durationMs", String(Math.round(durationMs)));
+            const res = await fetch("/api/mascot/stt", { method: "POST", body: fd });
+            const data = await res.json();
+            if (!res.ok || data.empty || !data.transcript?.trim()) {
+              setModalError("Didn't catch that clearly — tap mic again or type.");
+              return;
+            }
+            const rawText = String(data.transcript).trim();
+            if (field === "phone") {
+              const parsed = normalizeHindiPhoneNumber(rawText);
+              if (parsed.normalized) {
+                setModalPhone(parsed.normalized);
+              } else {
+                const digitsOnly = rawText.replace(/\D/g, "");
+                setModalPhone(digitsOnly || rawText);
+                setModalError("Please speak or type a 10-digit mobile number starting with 6–9.");
+              }
+            } else if (field === "name") {
+              const cleaned = rawText
+                .replace(/^(mera\s+naam|my\s+name\s+is|i\s+am|naam)\s+/i, "")
+                .replace(/\s+(hai|hoon|hu|ji)\.?$/i, "")
+                .replace(/[.!?।]+$/g, "")
+                .trim();
+              setModalName(cleaned || rawText);
+            } else {
+              setModalAddress(rawText.replace(/[.!?।]+$/g, "").trim());
+            }
+          } catch {
+            setModalError("Speech service error — you can type directly.");
+          } finally {
+            isBusyRef.current = false;
+          }
+        };
+
+        modalRecorderRef.current = recorder;
+        recorder.start();
+        // Auto-stop after 8 seconds for quick snappy capture
+        setTimeout(() => {
+          if (modalRecorderRef.current === recorder && recorder.state !== "inactive") {
+            recorder.stop();
+          }
+        }, 8000);
+      } catch {
+        setModalError("Mic permission denied — please type instead.");
+        isBusyRef.current = false;
+      }
+    },
+    [modalRecordingField, stopModalMic]
+  );
+
   const runChatTurn = useCallback(
-    async (transcript: string, sttMs?: number) => {
+    async (transcript: string, sttMs?: number, contextOverrides?: ChatContextOverrides) => {
       const clean = transcript.trim();
       if (!clean) return;
 
@@ -594,8 +905,12 @@ export default function MascotAgentTestPage() {
         /(detect\s*(my\s*)?location|share\s*(my\s*)?location|get\s*(my\s*)?location|meri\s+location|location\s+detect|लोकेशन\s+डिटेक्ट|मेरी\s+लोकेशन)/i.test(
           clean
         );
-      let effectiveGps = snap.hasDeliveryGps;
-      let effectiveAddress = snap.deliveryAddress.trim();
+      let effectiveGps = contextOverrides?.hasDeliveryGps ?? snap.hasDeliveryGps;
+      let effectiveAddress = (contextOverrides?.deliveryAddress ?? snap.deliveryAddress).trim();
+      const effectiveName = (contextOverrides?.name ?? snap.customerName).trim();
+      const effectivePhone = (contextOverrides?.phone ?? snap.customerPhone).trim();
+      const effectiveOrderType = contextOverrides?.orderType ?? snap.orderType;
+
       if (isDetectLocationPhrase) {
         const gpsResult = await detectUserLocation();
         effectiveGps = gpsResult.ok;
@@ -629,12 +944,12 @@ export default function MascotAgentTestPage() {
             history: snap.history.slice(-12),
             cartSnapshot: snap.cart,
             customerContext: {
-              ...(snap.customerName.trim()
-                ? { savedName: snap.customerName.trim(), name: snap.customerName.trim() }
+              ...(effectiveName
+                ? { savedName: effectiveName, name: effectiveName }
                 : {}),
-              ...(snap.customerPhone.trim() ? { phone: snap.customerPhone.trim() } : {}),
+              ...(effectivePhone ? { phone: effectivePhone } : {}),
               ...(effectiveAddress ? { deliveryAddress: effectiveAddress } : {}),
-              ...(snap.orderType ? { orderType: snap.orderType } : {}),
+              ...(effectiveOrderType ? { orderType: effectiveOrderType } : {}),
               hasDeliveryGps: effectiveGps,
               currentPage: "/menu",
               hasSeenSummary: snap.hasSeenSummary,
@@ -645,6 +960,10 @@ export default function MascotAgentTestPage() {
         const serverState = chatRes.headers.get("x-mascot-state");
         const serverSeen = chatRes.headers.get("x-mascot-has-seen-summary");
         const serverPayment = chatRes.headers.get("x-mascot-payment-method");
+        const fastPathHit = chatRes.headers.get("x-mascot-fast-path") === "true";
+        const shouldOpenCustomerModal =
+          chatRes.headers.get("x-mascot-request-customer-modal") === "true";
+        const requestedFieldsRaw = chatRes.headers.get("x-mascot-customer-fields");
         if (serverState) setMachineState(serverState);
         if (serverSeen !== null) setHasSeenSummary(serverSeen === "true");
         if (serverPayment) setPaymentMethod(serverPayment);
@@ -665,6 +984,24 @@ export default function MascotAgentTestPage() {
         setMood(chatData.mood);
         if (chatData.quickChips.length > 0) setQuickChips(chatData.quickChips);
 
+        if (shouldOpenCustomerModal) {
+          const parsedFields = (requestedFieldsRaw ?? "name,phone")
+            .split(",")
+            .map((f) => f.trim())
+            .filter(
+              (f): f is CustomerModalField =>
+                f === "name" || f === "phone" || f === "address" || f === "gps"
+            );
+          const inferredType =
+            chatData.toolCalls.find((t) => t.name === "setOrderType")?.args.orderType ??
+            chatData.toolCalls.find((t) => t.name === "setCustomerInfo")?.args.orderType ??
+            effectiveOrderType;
+          openCustomerDetailsModal(
+            parsedFields.length > 0 ? parsedFields : ["name", "phone"],
+            inferredType
+          );
+        }
+
         setHistory((prev) =>
           [
             ...prev,
@@ -673,6 +1010,7 @@ export default function MascotAgentTestPage() {
           ].slice(-12)
         );
 
+        const vadStopMs = sttMs !== undefined ? vadSilenceMsRef.current : 0;
         const msgId = `a-${Date.now()}`;
         setMessages((prev) => [
           ...prev,
@@ -682,17 +1020,39 @@ export default function MascotAgentTestPage() {
             text: chatData.displayText,
             mood: chatData.mood,
             toolCalls: chatData.toolCalls,
-            latencies: { sttMs, chatMs: chatData.latencyMs },
+            latencies: {
+              vadStopMs,
+              sttMs,
+              chatMs: chatData.latencyMs,
+              fastPathHit,
+            },
           },
         ]);
 
         try {
-          const ttsMs = await playTtsAndWait(chatData.replyTextHindi);
-          if (ttsMs !== undefined) {
+          const ttsMetrics = await playTtsAndWait(chatData.replyTextHindi);
+          if (ttsMetrics !== undefined) {
+            const totalPerceivedMs =
+              vadStopMs +
+              (sttMs ?? 0) +
+              (chatData.latencyMs ?? 0) +
+              ttsMetrics.ttsFirstAudioMs;
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === msgId
-                  ? { ...m, latencies: { sttMs, chatMs: chatData.latencyMs, ttsMs } }
+                  ? {
+                      ...m,
+                      latencies: {
+                        vadStopMs,
+                        sttMs,
+                        chatMs: chatData.latencyMs,
+                        fastPathHit,
+                        ttsFirstAudioMs: ttsMetrics.ttsFirstAudioMs,
+                        ttsTotalMs: ttsMetrics.ttsTotalMs,
+                        ttsCacheHit: ttsMetrics.cacheHit,
+                        totalPerceivedMs,
+                      },
+                    }
                   : m
               )
             );
@@ -716,8 +1076,59 @@ export default function MascotAgentTestPage() {
         setIsBusy(false);
       }
     },
-    [applyToolCallsLocally, detectUserLocation, playTtsAndWait]
+    [applyToolCallsLocally, detectUserLocation, openCustomerDetailsModal, playTtsAndWait]
   );
+
+  const handleModalSubmit = async () => {
+    stopModalMic();
+    setModalError(null);
+    const trimmedName = modalName.trim();
+    const trimmedAddr = modalAddress.trim();
+    const rawPhone = modalPhone.trim();
+    const phoneCheck = rawPhone ? normalizeHindiPhoneNumber(rawPhone) : null;
+
+    if (modalOrderType === "PICKUP" || modalOrderType === "DELIVERY") {
+      if (!phoneCheck || !phoneCheck.isValid || !phoneCheck.normalized) {
+        setModalError(
+          phoneCheck?.reason === "INVALID_START_DIGIT"
+            ? "Indian mobile numbers must start with 6, 7, 8, or 9."
+            : phoneCheck?.digitCount
+              ? `Heard ${phoneCheck.digitCount} digits — please enter a valid 10-digit mobile number.`
+              : "Please enter a valid 10-digit mobile number (type or tap mic)."
+        );
+        return;
+      }
+    } else if (rawPhone && (!phoneCheck || !phoneCheck.isValid || !phoneCheck.normalized)) {
+      setModalError("Invalid phone number. Leave blank for Dine-In or enter 10 digits starting with 6–9.");
+      return;
+    }
+
+    if (modalOrderType === "DELIVERY" && !trimmedAddr && !hasDeliveryGps) {
+      setModalError("Please detect GPS location or enter your delivery address.");
+      return;
+    }
+
+    const finalPhone = phoneCheck?.normalized ?? "";
+    setOrderType(modalOrderType);
+    if (trimmedName) setCustomerName(trimmedName);
+    if (finalPhone) setCustomerPhone(finalPhone);
+    if (trimmedAddr) setDeliveryAddress(trimmedAddr);
+    setIsCustomerModalOpen(false);
+
+    const summaryParts = [
+      trimmedName ? `Mera naam ${trimmedName} hai` : "",
+      finalPhone ? `phone number ${finalPhone}` : "phone skip",
+      modalOrderType === "DELIVERY" && trimmedAddr ? `address ${trimmedAddr}` : "",
+    ].filter(Boolean);
+
+    await runChatTurn(summaryParts.join(", "), undefined, {
+      orderType: modalOrderType,
+      name: trimmedName || undefined,
+      phone: finalPhone || undefined,
+      deliveryAddress: trimmedAddr || undefined,
+      hasDeliveryGps,
+    });
+  };
 
   const transcribeAndRespond = useCallback(
     async (blob: Blob, durationMs: number, mimeType: string) => {
@@ -781,13 +1192,26 @@ export default function MascotAgentTestPage() {
 
     chunksRef.current = [];
     const mimeType = pickRecorderMimeType();
-    const recorder = mimeType
-      ? new MediaRecorder(stream, { mimeType })
-      : new MediaRecorder(stream);
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType
+        ? new MediaRecorder(stream, {
+            mimeType,
+            audioBitsPerSecond: SPEECH_AUDIO_BITRATE,
+          })
+        : new MediaRecorder(stream, {
+            audioBitsPerSecond: SPEECH_AUDIO_BITRATE,
+          });
+    } catch {
+      recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+    }
 
     const startedAt = Date.now();
     speechStartedAtRef.current = startedAt;
     lastVoiceAtRef.current = startedAt;
+    voicedFramesRef.current = VAD_TRIGGER_FRAMES;
     isRecordingUtteranceRef.current = true;
     setIsUserSpeaking(true);
     setStatusLabel("Listening... pause when you finish speaking");
@@ -798,12 +1222,19 @@ export default function MascotAgentTestPage() {
 
     recorder.onstop = () => {
       const durationMs = Date.now() - startedAt;
+      const voicedFrames = voicedFramesRef.current;
       isRecordingUtteranceRef.current = false;
       speechStartedAtRef.current = null;
+      triggerFramesRef.current = 0;
+      voicedFramesRef.current = 0;
       setIsUserSpeaking(false);
 
       if (!liveVoiceRef.current && chunksRef.current.length === 0) return;
-      if (durationMs < VAD_MIN_SPEECH_MS) return;
+      if (durationMs < VAD_MIN_SPEECH_MS || voicedFrames < VAD_MIN_VOICED_FRAMES) {
+        chunksRef.current = [];
+        setStatusLabel("Live Voice active — ignored background noise");
+        return;
+      }
 
       const actualType = recorder.mimeType || mimeType || "audio/webm";
       const blob = new Blob(chunksRef.current, { type: actualType });
@@ -863,22 +1294,44 @@ export default function MascotAgentTestPage() {
         setAudioLevel(Math.min(1, rms * 8));
 
         const now = Date.now();
-        // Only listen for new speech while NOT transcribing/thinking/playing TTS
-        if (!isBusyRef.current && !isSpeakingTtsRef.current) {
+        const inEchoCooldown = now - ttsEndedAtRef.current < VAD_POST_TTS_COOLDOWN_MS;
+        // Only listen for new speech while NOT busy, NOT playing TTS, NOT in echo cooldown, and modal closed
+        if (
+          !isBusyRef.current &&
+          !isSpeakingTtsRef.current &&
+          !inEchoCooldown &&
+          !isCustomerModalOpenRef.current
+        ) {
           if (rms > VAD_SPEECH_THRESHOLD) {
             lastVoiceAtRef.current = now;
             if (!isRecordingUtteranceRef.current) {
-              beginUtteranceRecording();
+              triggerFramesRef.current += 1;
+              if (triggerFramesRef.current >= VAD_TRIGGER_FRAMES) {
+                triggerFramesRef.current = 0;
+                beginUtteranceRecording();
+              }
+            } else {
+              voicedFramesRef.current += 1;
             }
-          } else if (isRecordingUtteranceRef.current) {
-            const silentFor = now - lastVoiceAtRef.current;
-            const totalFor = now - (speechStartedAtRef.current ?? now);
-            if (silentFor >= VAD_SILENCE_STOP_MS || totalFor >= VAD_MAX_UTTERANCE_MS) {
-              if (recorderRef.current && recorderRef.current.state !== "inactive") {
-                recorderRef.current.stop();
+          } else {
+            triggerFramesRef.current = 0;
+            if (isRecordingUtteranceRef.current) {
+              const silentFor = now - lastVoiceAtRef.current;
+              const totalFor = now - (speechStartedAtRef.current ?? now);
+              // Give extra grace on short openers (< 1.2s) so words like "हमें..." aren't chopped mid-sentence!
+              const adaptiveStopMs =
+                totalFor < 1200
+                  ? vadSilenceMsRef.current + VAD_SHORT_UTT_GRACE_MS
+                  : vadSilenceMsRef.current;
+              if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
+                if (recorderRef.current && recorderRef.current.state !== "inactive") {
+                  recorderRef.current.stop();
+                }
               }
             }
           }
+        } else {
+          triggerFramesRef.current = 0;
         }
 
         vadRafRef.current = requestAnimationFrame(monitorLoop);
@@ -893,6 +1346,9 @@ export default function MascotAgentTestPage() {
 
   const handleReset = () => {
     stopLiveVoice();
+    stopModalMic();
+    setIsCustomerModalOpen(false);
+    setModalError(null);
     setSessionId(`dev-${Date.now()}`);
     setMessages([]);
     setHistory([]);
@@ -936,6 +1392,25 @@ export default function MascotAgentTestPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Locked Shalini Voice Badge (pitch 0 · 16 kHz MP3) */}
+            <div className="flex items-center gap-2 bg-orange-50/80 border border-orange-200 rounded-full px-3 py-1 text-xs">
+              <span className="font-semibold text-orange-950 whitespace-nowrap">
+                {VOICE_PRESETS[0]!.label}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void playTtsAndWait(
+                    "नमस्ते जी! Hello Pizza Cafe में आपका स्वागत है।"
+                  ).catch((err) =>
+                    setErrorMsg(err instanceof Error ? err.message : "Voice test failed")
+                  )
+                }
+                className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-primary text-white hover:brightness-110 cursor-pointer"
+              >
+                Test
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => setAutoSpeak((v) => !v)}
@@ -968,7 +1443,7 @@ export default function MascotAgentTestPage() {
         {/* Main 2-Column Workspace (locked to viewport height — zero page jump!) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
           {/* LEFT: Conversation + Hands-Free Voice Dock (8 cols) */}
-          <div className="lg:col-span-8 bg-white border border-warm-200 rounded-3xl flex flex-col h-[70vh] lg:h-full min-h-0 shadow-sm overflow-hidden">
+          <div className="lg:col-span-8 min-w-0 bg-white border border-warm-200 rounded-3xl flex flex-col h-[70vh] lg:h-full min-h-0 shadow-sm overflow-hidden">
             {activeFilter && (
               <div className="shrink-0 px-5 py-1.5 bg-orange-50 border-b border-orange-200 text-xs text-orange-900 font-medium flex items-center justify-between">
                 <span>
@@ -1017,10 +1492,34 @@ export default function MascotAgentTestPage() {
                     {m.text}
                   </div>
                   {m.latencies && (
-                    <div className="text-[11px] text-warm-400 mt-1 px-1 flex items-center gap-1.5">
-                      {m.latencies.sttMs !== undefined ? `STT ${m.latencies.sttMs}ms · ` : ""}
-                      Chat {m.latencies.chatMs ?? 0}ms
-                      {m.latencies.ttsMs !== undefined ? ` · TTS ${m.latencies.ttsMs}ms` : ""}
+                    <div className="text-[11px] text-warm-400 mt-1 px-1 flex flex-wrap items-center gap-1.5">
+                      {m.latencies.vadStopMs ? <span>VAD {m.latencies.vadStopMs}ms ·</span> : null}
+                      {m.latencies.sttMs !== undefined ? <span>STT {m.latencies.sttMs}ms ·</span> : null}
+                      <span>Chat {m.latencies.chatMs ?? 0}ms</span>
+                      {m.latencies.fastPathHit && (
+                        <span className="px-1.5 py-px rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold tracking-wide">
+                          FAST-PATH
+                        </span>
+                      )}
+                      {m.latencies.ttsFirstAudioMs !== undefined && (
+                        <span>
+                          · TTS 1st {m.latencies.ttsFirstAudioMs}ms
+                          {m.latencies.ttsTotalMs !== undefined &&
+                          m.latencies.ttsTotalMs !== m.latencies.ttsFirstAudioMs
+                            ? ` (all ${m.latencies.ttsTotalMs}ms)`
+                            : ""}
+                        </span>
+                      )}
+                      {m.latencies.ttsCacheHit && (
+                        <span className="px-1.5 py-px rounded bg-sky-100 text-sky-800 text-[9px] font-bold tracking-wide">
+                          CACHE HIT
+                        </span>
+                      )}
+                      {m.latencies.totalPerceivedMs !== undefined && (
+                        <span className="font-semibold text-warm-600">
+                          · Perceived {m.latencies.totalPerceivedMs}ms
+                        </span>
+                      )}
                     </div>
                   )}
                   {showTools && m.toolCalls && m.toolCalls.length > 0 && (
@@ -1122,6 +1621,21 @@ export default function MascotAgentTestPage() {
                   )}
                   {statusLabel}
                 </span>
+                <label className="flex items-center gap-1.5 text-[11px] text-warm-500 whitespace-nowrap">
+                  Pause
+                  <input
+                    type="range"
+                    min={800}
+                    max={1800}
+                    step={100}
+                    value={vadSilenceMs}
+                    onChange={(e) => setVadSilenceMs(Number(e.target.value))}
+                    className="w-16 accent-primary cursor-pointer"
+                  />
+                  <span className="font-mono text-warm-700 w-10 text-right">
+                    {(vadSilenceMs / 1000).toFixed(1)}s
+                  </span>
+                </label>
                 <audio
                   ref={audioRef}
                   onEnded={() => {
@@ -1281,7 +1795,22 @@ export default function MascotAgentTestPage() {
 
             {/* Session State (Clean, Zero Clipping) */}
             <div className="bg-white border border-warm-200 rounded-2xl p-4 shadow-sm space-y-3 text-xs">
-              <h2 className="font-bold text-sm">Session State</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="font-bold text-sm">Session State</h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openCustomerDetailsModal(
+                      orderType === "DELIVERY"
+                        ? ["name", "phone", "address", "gps"]
+                        : ["name", "phone"]
+                    )
+                  }
+                  className="flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" /> Quick Popup
+                </button>
+              </div>
 
               <div className="space-y-1.5 bg-warm-50 border border-warm-100 rounded-xl p-3">
                 <div className="flex items-center justify-between gap-2">
@@ -1368,6 +1897,234 @@ export default function MascotAgentTestPage() {
           </div>
         </div>
       </div>
+
+      {/* Quick Customer Details Pop-up Modal (Voice OR Typing!) */}
+      {isCustomerModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              stopModalMic();
+              setIsCustomerModalOpen(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-md bg-white rounded-3xl border border-warm-200 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-primary to-orange-500 text-white flex items-center justify-center shrink-0">
+                  <Phone className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-warm-900">
+                    Enter Your Details
+                  </h3>
+                  <p className="text-xs text-warm-500">
+                    Type it or tap the mic to speak — super fast!
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  stopModalMic();
+                  setIsCustomerModalOpen(false);
+                }}
+                aria-label="Close modal"
+                className="p-1.5 rounded-full hover:bg-warm-100 text-warm-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Order Type Pills */}
+            <div className="grid grid-cols-3 gap-1.5 bg-warm-100 p-1 rounded-xl">
+              {(["DINE_IN", "PICKUP", "DELIVERY"] as MascotOrderType[]).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => {
+                    setModalOrderType(t);
+                    setModalError(null);
+                  }}
+                  className={`py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    modalOrderType === t
+                      ? "bg-white text-primary shadow-xs"
+                      : "text-warm-600 hover:text-warm-900"
+                  }`}
+                >
+                  {t === "DINE_IN" ? "Dine-In" : t === "PICKUP" ? "Pickup" : "Delivery"}
+                </button>
+              ))}
+            </div>
+
+            {/* Name Input + Mic */}
+            <div className="space-y-1">
+              <label className="flex items-center gap-1 text-xs font-semibold text-warm-700">
+                <User className="w-3.5 h-3.5 text-warm-400" />
+                Name <span className="text-warm-400 font-normal">(optional)</span>
+              </label>
+              <div className="flex gap-2">
+                <input
+                  value={modalName}
+                  onChange={(e) => setModalName(e.target.value)}
+                  placeholder="Enter your name..."
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-warm-100 border border-warm-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => void toggleModalMic("name")}
+                  aria-label="Speak your name"
+                  className={`px-3.5 rounded-xl border flex items-center gap-1 text-xs font-semibold cursor-pointer transition ${
+                    modalRecordingField === "name"
+                      ? "bg-red-500 border-red-500 text-white animate-pulse"
+                      : "bg-white border-warm-200 text-warm-700 hover:bg-orange-50"
+                  }`}
+                >
+                  {modalRecordingField === "name" ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Phone Input + Mic + Live Validation */}
+            <div className="space-y-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-warm-700">
+                <span className="flex items-center gap-1">
+                  <Phone className="w-3.5 h-3.5 text-warm-400" />
+                  Mobile Number{" "}
+                  <span className="text-warm-400 font-normal">
+                    ({modalOrderType === "DINE_IN" ? "optional" : "10 digits"})
+                  </span>
+                </span>
+                {modalPhone.trim() && (() => {
+                  const liveCheck = normalizeHindiPhoneNumber(modalPhone);
+                  return liveCheck.isValid ? (
+                    <span className="text-emerald-600 font-semibold">10 digits ✓</span>
+                  ) : (
+                    <span className="text-red-600 font-medium">
+                      {liveCheck.digitCount ?? 0}/10
+                    </span>
+                  );
+                })()}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  ref={modalPhoneInputRef}
+                  type="tel"
+                  inputMode="numeric"
+                  value={modalPhone}
+                  onChange={(e) => {
+                    setModalPhone(e.target.value);
+                    setModalError(null);
+                  }}
+                  placeholder="e.g. 9876543210 or tap mic"
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-warm-100 border border-warm-200 text-sm font-mono tracking-wide focus:outline-none focus:ring-2 focus:ring-primary/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => void toggleModalMic("phone")}
+                  aria-label="Speak your phone number"
+                  className={`px-3.5 rounded-xl border flex items-center gap-1 text-xs font-semibold cursor-pointer transition ${
+                    modalRecordingField === "phone"
+                      ? "bg-red-500 border-red-500 text-white animate-pulse"
+                      : "bg-primary/10 border-primary/25 text-primary hover:bg-primary/15"
+                  }`}
+                >
+                  {modalRecordingField === "phone" ? (
+                    <>
+                      <MicOff className="w-4 h-4" /> Stop
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-4 h-4" /> Speak
+                    </>
+                  )}
+                </button>
+              </div>
+              {modalRecordingField === "phone" && (
+                <p className="text-[11px] text-primary font-medium">
+                  Listening... say your 10-digit number in Hindi or English!
+                </p>
+              )}
+            </div>
+
+            {/* Delivery Address + GPS (only for Delivery or when GPS requested) */}
+            {(modalOrderType === "DELIVERY" ||
+              modalFields.includes("address") ||
+              modalFields.includes("gps")) && (
+              <div className="space-y-1.5">
+                <label className="flex items-center gap-1 text-xs font-semibold text-warm-700">
+                  <MapPin className="w-3.5 h-3.5 text-warm-400" />
+                  Delivery Address & GPS
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={modalAddress}
+                    onChange={(e) => setModalAddress(e.target.value)}
+                    placeholder="House / street / sector"
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-warm-100 border border-warm-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void toggleModalMic("address")}
+                    aria-label="Speak your address"
+                    className={`px-3.5 rounded-xl border flex items-center gap-1 text-xs font-semibold cursor-pointer transition ${
+                      modalRecordingField === "address"
+                        ? "bg-red-500 border-red-500 text-white animate-pulse"
+                        : "bg-white border-warm-200 text-warm-700 hover:bg-orange-50"
+                    }`}
+                  >
+                    {modalRecordingField === "address" ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await detectUserLocation();
+                    if (res.address) setModalAddress(res.address);
+                  }}
+                  disabled={isDetectingLocation}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <MapPin className="w-3.5 h-3.5" />
+                  {isDetectingLocation
+                    ? "Detecting GPS..."
+                    : hasDeliveryGps
+                      ? "GPS Location Ready ✓ (Re-detect)"
+                      : "Detect My GPS Location"}
+                </button>
+              </div>
+            )}
+
+            {modalError && (
+              <div className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                {modalError}
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  stopModalMic();
+                  setIsCustomerModalOpen(false);
+                }}
+                className="px-4 py-2.5 rounded-xl border border-warm-200 text-xs font-semibold text-warm-700 hover:bg-warm-100 cursor-pointer"
+              >
+                Skip
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleModalSubmit()}
+                disabled={isBusy}
+                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-primary to-orange-500 text-white text-sm font-bold shadow-md hover:brightness-105 disabled:opacity-50 cursor-pointer"
+              >
+                Save & Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

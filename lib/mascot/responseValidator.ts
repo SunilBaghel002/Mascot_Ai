@@ -440,8 +440,13 @@ export function enforceConversationalRules(params: {
     }
   }
 
-  // Rule 1 — Short & Punchy (max 2 sentences, <= 260 chars target for TTS)
-  const shortHindi = enforceShortReply(replyHindi, 2, 260);
+  // Rule 1 — Short & Punchy (strip standalone greeting prefix on unavailable replies so alternatives aren't chopped!)
+  const strippedForBrevity = replyHindi.replace(/^(?:नमस्ते|हेलो|हाय)\s*जी[!.,।]*\s+/i, "");
+  const shortSourceHindi =
+    strippedForBrevity.length >= 25 && /(उपलब्ध नहीं|नहीं है|not available)/i.test(strippedForBrevity)
+      ? strippedForBrevity
+      : replyHindi;
+  const shortHindi = enforceShortReply(shortSourceHindi, 2, 260);
   if (shortHindi.trimmed) {
     replyHindi = shortHindi.text;
     rulesApplied.push("rule1_short_reply");
@@ -450,6 +455,18 @@ export function enforceConversationalRules(params: {
   if (shortDisplay.trimmed) {
     displayText = shortDisplay.text;
   }
+
+  // Clean accidental mixed-script item words (e.g. "मार्gherita" -> "Margherita", "फ़ार्मhouse" -> "Farmhouse")
+  const fixMixedScript = (text: string): string =>
+    text
+      .replace(/मार्[gG]herita/g, "Margherita")
+      .replace(/फ़ार्म[hH]ouse|फार्म[hH]ouse/g, "Farmhouse")
+      .replace(/पनीर\s*[tT]ikka/g, "Paneer Tikka")
+      .replace(/एक्स्ट्रा\s*[cC]heese/g, "Extra Cheese")
+      .replace(/चीज़ी\s*[dD]ip/g, "Cheesy Dip")
+      .replace(/\*\*([^*]+)\*\*/g, "$1");
+  replyHindi = fixMixedScript(replyHindi);
+  displayText = fixMixedScript(displayText);
 
   // Rule 7 — Dual-Script Output Hygiene (clean Devanagari TTS + readable caption)
   const sanitizedHindi = sanitizeTextForTTS(replyHindi);

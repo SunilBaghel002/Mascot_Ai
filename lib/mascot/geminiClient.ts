@@ -257,12 +257,12 @@ function resolveGeminiModel(): string {
   return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
 }
 
-async function callGeminiFlash(params: {
-  systemInstruction: string;
-  contents: Content[];
-  signal: AbortSignal;
-}): Promise<LlmTurnResult> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+const globalForGemini = globalThis as typeof globalThis & {
+  __mascotGenAI?: { apiKey: string; client: GoogleGenAI };
+};
+
+export function getSingletonGeminiClient(apiKeyOverride?: string): GoogleGenAI {
+  const apiKey = (apiKeyOverride ?? process.env.GEMINI_API_KEY)?.trim();
   if (!apiKey) {
     throw new GeminiChatError(
       "NETWORK_ERROR",
@@ -270,15 +270,31 @@ async function callGeminiFlash(params: {
       "Gemini API key is not configured on the server."
     );
   }
+  if (
+    globalForGemini.__mascotGenAI &&
+    globalForGemini.__mascotGenAI.apiKey === apiKey
+  ) {
+    return globalForGemini.__mascotGenAI.client;
+  }
+  const client = new GoogleGenAI({ apiKey });
+  globalForGemini.__mascotGenAI = { apiKey, client };
+  return client;
+}
 
-  const ai = new GoogleGenAI({ apiKey });
+async function callGeminiFlash(params: {
+  systemInstruction: string;
+  contents: Content[];
+  signal: AbortSignal;
+}): Promise<LlmTurnResult> {
+  const ai = getSingletonGeminiClient();
+  // DO NOT pass thinkingConfig: { thinkingBudget: 0 } to gemini-3.5-flash-lite — returns HTTP 400 INVALID_ARGUMENT.
   const response = await ai.models.generateContent({
     model: resolveGeminiModel(),
     contents: params.contents,
     config: {
       systemInstruction: params.systemInstruction,
-      temperature: 0.3,
-      maxOutputTokens: 300,
+      temperature: 0.45,
+      maxOutputTokens: 280,
       tools: [{ functionDeclarations: MASCOT_FUNCTION_DECLARATIONS }],
       abortSignal: params.signal,
     },
@@ -348,6 +364,7 @@ export async function runMascotChatTurn(params: {
   request: MascotChatRequest;
   menuContext: LiveMenuContext;
   currentState?: string;
+  consecutiveEnglishTurns?: number;
   generateFn?: LlmGenerateFn;
   timeoutMs?: number;
 }): Promise<MascotChatResponse> {
@@ -358,7 +375,10 @@ export async function runMascotChatTurn(params: {
     menuContext,
     request.customerContext,
     request.cartSnapshot,
-    { currentState: params.currentState }
+    {
+      currentState: params.currentState,
+      consecutiveEnglishTurns: params.consecutiveEnglishTurns,
+    }
   );
   const contents = buildGeminiContents(request);
 

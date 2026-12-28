@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { POST as sttPost } from "@/app/api/mascot/stt/route";
 import { POST as chatPost } from "@/app/api/mascot/chat/route";
 import {
+  buildCafeSttKeyterms,
   isNoisyOrEmptyTranscript,
   resolveMinSttConfidence,
 } from "@/lib/mascot/sarvamClient";
@@ -105,8 +106,25 @@ async function main(): Promise<void> {
   assert.equal(isNoisyOrEmptyTranscript("ok"), false, "'ok' must remain valid");
   assert.equal(isNoisyOrEmptyTranscript("जी"), false, "'जी' must remain valid");
   assert.equal(isNoisyOrEmptyTranscript("Pizza dikhao"), false);
-  assert.equal(resolveMinSttConfidence(), 0.35);
-  console.log("  ✅ Noise transcript classifier & confidence threshold verified");
+  assert.equal(resolveMinSttConfidence(), 0.45);
+  const keyterms = await buildCafeSttKeyterms();
+  assert.equal(
+    keyterms.some((t) => /packaged|250ml|off[\s-]*hours/i.test(t)),
+    false,
+    "STT keyterms must exclude packaging/volume SKU tokens that cause phantom hits"
+  );
+  console.log("  ✅ Noise transcript classifier, threshold (0.45) & clean keyterms verified");
+
+  // (a0) Phantom keyterm hallucination ("Packaged Coke 250ml") with no order verb on low confidence
+  const resPhantom = await runSttWithMock(
+    { transcript: "Packaged Coke 250ml", language_code: "en-IN", language_probability: 0.6 },
+    "1b"
+  );
+  assert.equal(resPhantom.status, 200);
+  assert.equal(resPhantom.json.transcript, "");
+  assert.equal(resPhantom.json.empty, true);
+  assert.equal(resPhantom.json.lowConfidence, true);
+  console.log("  ✅ (a0) Phantom 'Packaged Coke 250ml' hallucination rejected as lowConfidence");
 
   // (a) Empty transcript from Sarvam STT
   const resEmpty = await runSttWithMock(

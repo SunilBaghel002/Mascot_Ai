@@ -149,6 +149,7 @@ export async function POST(request: NextRequest) {
       format,
       languageCode: "hi-IN",
       keyterms,
+      ...(durationMs !== null ? { durationMs } : {}),
     });
 
     if (result.empty) {

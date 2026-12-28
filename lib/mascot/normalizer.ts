@@ -349,3 +349,35 @@ export function sanitizeTextForTTS(text: string): string {
   }
   return sliced.trim();
 }
+
+/**
+ * Splits reply text into max 2 clean sentence chunks for pipelined TTS playback
+ * (Sentence 1 synthesizes and plays immediately while Sentence 2 fetches concurrently).
+ * Never splits inside decimals (₹449.50, 22.05), common abbreviations, or grouped phone digits ("98, 765, 432, 10").
+ */
+export function splitTextForPipelinedTTS(text: string): string[] {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+
+  // Protect abbreviations and decimal numbers from false splits
+  const protectedText = clean
+    .replace(/\b(incl|e\.g|i\.e|rs|approx|vs|mr|mrs|ms|dr|no|govt)\./gi, (m) =>
+      m.replace(/\./g, "\u0000")
+    )
+    .replace(/(\d)\.(\d)/g, "$1\u0000$2");
+
+  // Match first real sentence terminator (।, ?, !, or period followed by whitespace + non-digit)
+  const boundaryMatch = protectedText.match(
+    /^(.+?(?:[।!?]+|\.(?=\s+[^\d\s])))\s+(.+)$/
+  );
+  if (!boundaryMatch) {
+    return [clean];
+  }
+
+  const first = boundaryMatch[1]!.replace(/\u0000/g, ".").trim();
+  const rest = boundaryMatch[2]!.replace(/\u0000/g, ".").trim();
+  if (!first || !rest || first.length < 4 || rest.length < 4) {
+    return [clean];
+  }
+  return [first, rest];
+}

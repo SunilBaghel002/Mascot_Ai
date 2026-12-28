@@ -598,6 +598,12 @@
     },
     "turns": [
       {
+        "userText": "Cash se pay karunga",
+        "asserts": {
+          "forbiddenTools": ["submitOrderToPOS"]
+        }
+      },
+      {
         "userText": "Order summary dikhao",
         "asserts": {
           "forbiddenTools": ["submitOrderToPOS"]

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import { getLiveMenuContext } from "@/lib/mascot/menuContext";
+import { warmMascotRuntime } from "@/lib/mascot/warmup";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +34,8 @@ export async function GET(request: NextRequest) {
 
   try {
     const menuContext = await getLiveMenuContext();
+    // Non-blocking background pre-warm of singletons & current IST Shalini 16kHz greetings
+    void warmMascotRuntime();
 
     return NextResponse.json(menuContext, {
       status: 200,

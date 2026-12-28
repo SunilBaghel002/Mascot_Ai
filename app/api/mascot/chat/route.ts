@@ -15,6 +15,7 @@ import {
   runMascotChatTurn,
 } from "@/lib/mascot/geminiClient";
 import { sanitizeSavedName } from "@/lib/mascot/greetingCache";
+import { tryDeterministicFastPath } from "@/lib/mascot/fastPath";
 import { getLiveMenuContext } from "@/lib/mascot/menuContext";
 import {
   ABUSIVE_BOUNDARY_REPLY,
@@ -337,10 +338,75 @@ export async function POST(request: NextRequest) {
       },
     };
 
+    // 5a. Deterministic <50ms fast-path for pure unambiguous button taps / navigation
+    const fastPathHit = tryDeterministicFastPath({
+      transcript: effectiveRequest.transcript,
+      cartSnapshot: effectiveRequest.cartSnapshot,
+      customerContext: effectiveRequest.customerContext,
+      previousState: machineRecord.state,
+      historyLength: effectiveRequest.history.length,
+      liveMenu: menuContext,
+      startedAt,
+    });
+    if (fastPathHit) {
+      setSessionMachineState(chatRequest.sessionId, {
+        state: fastPathHit.nextState,
+        hasSeenSummary: fastPathHit.hasSeenSummary,
+        activeItemId: undefined,
+        activeItemName: undefined,
+        pendingAddOnNames: undefined,
+        preferredPayment: machineRecord.preferredPayment,
+      });
+      const fpLatency = Date.now() - startedAt;
+      logMascotEvent({
+        eventType: "chat_turn",
+        sessionId: chatRequest.sessionId,
+        turnNumber: sessionStatus.turnsUsed,
+        stateBefore: machineRecord.state,
+        stateAfter: fastPathHit.nextState,
+        transcript: chatRequest.transcript,
+        toolCalls: fastPathHit.response.toolCalls,
+        validationErrors: [`fast_path_${fastPathHit.intent}`],
+        mood: fastPathHit.response.mood,
+        cartItemCount,
+        cartTotal,
+        dryRun: effectiveDryRun,
+        latencyMs: { chatMs: fpLatency, totalMs: fpLatency },
+      });
+      return NextResponse.json(
+        { ...fastPathHit.response, latencyMs: fpLatency },
+        {
+          status: 200,
+          headers: {
+            "X-Mascot-State": fastPathHit.nextState,
+            "X-Mascot-Prev-State": machineRecord.state,
+            "X-Mascot-Has-Seen-Summary": String(fastPathHit.hasSeenSummary),
+            "X-Mascot-Fast-Path": "true",
+            "X-Mascot-Fast-Path-Intent": fastPathHit.intent,
+            "X-Mascot-Idle-Timeout-Sec": String(IDLE_TIMEOUT_SEC),
+            "X-Mascot-Turns-Remaining": String(sessionStatus.turnsRemaining),
+            "X-Mascot-Dry-Run": String(effectiveDryRun),
+            ...(fastPathHit.requestCustomerModal
+              ? {
+                  "X-Mascot-Request-Customer-Modal": "true",
+                  "X-Mascot-Customer-Fields": (
+                    fastPathHit.customerModalFields ?? ["name", "phone"]
+                  ).join(","),
+                }
+              : {}),
+            ...(machineRecord.preferredPayment
+              ? { "X-Mascot-Payment-Method": machineRecord.preferredPayment }
+              : {}),
+          },
+        }
+      );
+    }
+
     const rawResponse = await runMascotChatTurn({
       request: effectiveRequest,
       menuContext,
       currentState: machineRecord.state,
+      consecutiveEnglishTurns,
     });
 
     const transition = evaluateStateTransition({
@@ -360,6 +426,19 @@ export async function POST(request: NextRequest) {
       menuContext,
       consecutiveEnglishTurns,
     });
+
+    // Crisp English prompt when user is in English mode and customer modal is opening
+    if (
+      transition.requestCustomerModal &&
+      ruleResult.englishModeActive &&
+      transition.customerModalFields?.includes("phone")
+    ) {
+      const englishModalPrompt = transition.customerModalFields.includes("gps")
+        ? "Please enter your phone number and location — you can type or speak!"
+        : "Please enter your number — you can type it or speak it!";
+      ruleResult.response.replyTextHindi = englishModalPrompt;
+      ruleResult.response.displayText = englishModalPrompt;
+    }
 
     setSessionMachineState(chatRequest.sessionId, {
       state: transition.nextState,
@@ -426,6 +505,14 @@ export async function POST(request: NextRequest) {
         ...(issuedToken ? { "X-Mascot-Confirmation-Token": issuedToken } : {}),
         ...(validationErrorHeader
           ? { "X-Mascot-Validation-Error": validationErrorHeader }
+          : {}),
+        ...(transition.requestCustomerModal
+          ? {
+              "X-Mascot-Request-Customer-Modal": "true",
+              "X-Mascot-Customer-Fields": (
+                transition.customerModalFields ?? ["name", "phone"]
+              ).join(","),
+            }
           : {}),
         ...(transition.preferredPayment
           ? { "X-Mascot-Payment-Method": transition.preferredPayment }

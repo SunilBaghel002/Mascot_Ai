@@ -3,12 +3,15 @@ import { z } from "zod";
 import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import {
   getCachedGreeting,
-  isStandardGreeting,
+  isCacheableStaticTts,
   setCachedGreeting,
 } from "@/lib/mascot/greetingCache";
 import { sanitizeTextForTTS } from "@/lib/mascot/normalizer";
 import {
   buildOfflineFallbackPayload,
+  DEFAULT_MASCOT_SAMPLE_RATE,
+  resolveMascotPace,
+  resolveMascotPitch,
   resolveMascotSpeaker,
   SarvamSttError,
   synthesizeSpeech,
@@ -21,6 +24,7 @@ const TtsRequestSchema = z.object({
   text: z.string().trim().min(1, "text is required").max(2500),
   speaker: z.string().trim().min(1).max(80).optional(),
   pace: z.number().finite().min(0.5).max(2.0).optional(),
+  pitch: z.number().finite().min(-0.5).max(0.5).optional(),
 });
 
 export async function POST(request: NextRequest) {
@@ -92,13 +96,24 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // Lock Mascot TTS strictly to Shalini (pitch 0, 16000 Hz MP3) unless explicit env/override provided
   const speaker = resolveMascotSpeaker(parsed.data.speaker);
-  const pace = parsed.data.pace ?? 1.0;
-  const greetingEligible = isStandardGreeting(sanitizedText);
+  const pace = resolveMascotPace(parsed.data.pace);
+  const pitch = resolveMascotPitch(parsed.data.pitch);
+  const sampleRate = DEFAULT_MASCOT_SAMPLE_RATE;
+  const codec = "mp3" as const;
+  const cacheEligible = isCacheableStaticTts(sanitizedText);
 
-  // 4. Zero-Cost 6-Clip Greeting Cache Lookup
-  if (greetingEligible) {
-    const cached = getCachedGreeting(sanitizedText, speaker, pace);
+  // 4. Zero-Cost LRU Cache Lookup (6 IST Greetings + Static Fast-Path Replies)
+  if (cacheEligible) {
+    const cached = getCachedGreeting(
+      sanitizedText,
+      speaker,
+      pace,
+      pitch,
+      sampleRate,
+      codec
+    );
     if (cached) {
       const latencyMs = Date.now() - startedAt;
       logMascotEvent({
@@ -113,6 +128,9 @@ export async function POST(request: NextRequest) {
           "Content-Length": String(cached.audioBuffer.byteLength),
           "Cache-Control": "public, max-age=86400",
           "X-Mascot-Cache": "HIT",
+          "X-Mascot-Speaker": speaker,
+          "X-Mascot-Pitch": String(pitch),
+          "X-Mascot-Sample-Rate": String(sampleRate),
           "X-Mascot-Sanitized-Length": String(sanitizedText.length),
           "X-Mascot-Latency-Ms": String(latencyMs),
         },
@@ -120,22 +138,27 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // 5. Synthesize via Sarvam Bulbul V4 Flash
+  // 5. Synthesize via Sarvam Bulbul V4 Flash (16 kHz MP3 for speed + iOS Safari)
   try {
     const result = await synthesizeSpeech({
       text: sanitizedText,
       speaker,
+      pitch,
       pace,
-      codec: "mp3",
+      sampleRate,
+      codec,
     });
 
-    if (greetingEligible) {
+    if (cacheEligible) {
       setCachedGreeting(
         sanitizedText,
         speaker,
         pace,
         result.audioBuffer,
-        result.contentType
+        result.contentType,
+        pitch,
+        sampleRate,
+        codec
       );
     }
 
@@ -150,8 +173,11 @@ export async function POST(request: NextRequest) {
       headers: {
         "Content-Type": result.contentType,
         "Content-Length": String(result.audioBuffer.byteLength),
-        "Cache-Control": greetingEligible ? "public, max-age=86400" : "no-store",
-        "X-Mascot-Cache": greetingEligible ? "MISS" : "BYPASS",
+        "Cache-Control": cacheEligible ? "public, max-age=86400" : "no-store",
+        "X-Mascot-Cache": cacheEligible ? "MISS" : "BYPASS",
+        "X-Mascot-Speaker": result.speakerUsed,
+        "X-Mascot-Pitch": String(result.pitchUsed),
+        "X-Mascot-Sample-Rate": String(result.sampleRateUsed),
         "X-Mascot-Sanitized-Length": String(sanitizedText.length),
         "X-Mascot-Latency-Ms": String(result.latencyMs),
       },

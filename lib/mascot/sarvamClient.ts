@@ -84,7 +84,29 @@ export const MAX_AUDIO_DURATION_MS = 30_000; // 30s
 export const STT_TIMEOUT_MS = 10_000; // 10s
 export const TTS_TIMEOUT_MS = 10_000; // 10s
 export const DEFAULT_TTS_MODEL: SarvamAI.TextToSpeechModel = "bulbul:v4-flash";
-export const DEFAULT_MASCOT_SPEAKER = "shubh_enhi_ads";
+// Verified live on bulbul:v4-flash: bare "shalini" returns HTTP 400; "shalini_enhi_companion" accepts pitch=0 & 16000 Hz MP3.
+export const DEFAULT_MASCOT_SPEAKER = "shalini_enhi_companion";
+export const DEFAULT_MASCOT_PITCH = 0; // Locked zero pitch shift (natural Shalini tone)
+export const DEFAULT_MASCOT_PACE = 1.0; // Natural conversational speed
+export const DEFAULT_MASCOT_SAMPLE_RATE = 16000 as const; // 16 kHz MP3 (~58% faster than 22.05 kHz, universal iOS Safari support)
+
+export interface MascotVoicePreset {
+  id: string;
+  label: string;
+  description: string;
+  recommendedPitch: number;
+  recommendedPace: number;
+}
+
+export const MASCOT_VOICE_PRESETS: readonly MascotVoicePreset[] = [
+  {
+    id: "shalini_enhi_companion",
+    label: "Shalini (Locked Default)",
+    description: "Warm, gentle Hinglish female voice at natural pitch 0",
+    recommendedPitch: 0,
+    recommendedPace: 1.0,
+  },
+];
 const MAX_KEYTERMS = 50;
 const MAX_KEYTERM_LENGTH = 64;
 
@@ -179,13 +201,18 @@ export interface TranscribeAudioInput {
   mode?: SarvamAI.Mode;
   model?: SarvamAI.SpeechToTextModel;
   keyterms?: string[];
+  durationMs?: number;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
   apiKey?: string;
 }
 
-export const DEFAULT_MIN_STT_CONFIDENCE = 0.35;
+export const DEFAULT_MIN_STT_CONFIDENCE = 0.45;
 const NOISE_FILLER_REGEX = /^(?:uh+|um+|er+|ah+|hmm+|m+h*m+|ha+h+)$/i;
+const ORDER_INTENT_VERB_REGEX =
+  /\b(ek|do|teen|char|one|two|three|add|order|give|want|need|chahiye|de\s*do|dila|lao|le\s*lo|bhej|dikhao|hai\s*kya|available)\b|(एक|दो|तीन|चार|चाहिए|दे\s*दो|ऐड|ऑर्डर|दिखाओ|है\s*क्या|लाओ)/i;
+const SUSPICIOUS_PACKAGED_KEYTERM_REGEX =
+  /^\s*(?:packaged|bottled)\s+[a-z0-9\s]{1,30}\d+\s*(?:ml|l|g|gm|kg)\.?\s*$/i;
 
 export function resolveMinSttConfidence(): number {
   const raw = process.env.MASCOT_MIN_STT_CONFIDENCE?.trim();
@@ -242,25 +269,68 @@ function getSarvamApiKey(override?: string): string {
   return key;
 }
 
+const globalForSarvam = globalThis as typeof globalThis & {
+  __mascotSarvamClient?: { apiKey: string; client: SarvamAIClient };
+};
+
+export function getSingletonSarvamClient(
+  apiKey?: string,
+  fetchFn?: typeof fetch
+): SarvamAIClient {
+  const resolvedKey = getSarvamApiKey(apiKey);
+  if (fetchFn) {
+    // Tests injecting a mock fetch always receive a fresh isolated client
+    return new SarvamAIClient({
+      apiSubscriptionKey: resolvedKey,
+      fetch: fetchFn,
+    });
+  }
+  if (
+    globalForSarvam.__mascotSarvamClient &&
+    globalForSarvam.__mascotSarvamClient.apiKey === resolvedKey
+  ) {
+    return globalForSarvam.__mascotSarvamClient.client;
+  }
+  const client = new SarvamAIClient({ apiSubscriptionKey: resolvedKey });
+  globalForSarvam.__mascotSarvamClient = { apiKey: resolvedKey, client };
+  return client;
+}
+
 function createSarvamClient(
   apiKey: string,
   fetchFn?: typeof fetch
 ): SarvamAIClient {
-  return new SarvamAIClient({
-    apiSubscriptionKey: apiKey,
-    ...(fetchFn ? { fetch: fetchFn } : {}),
-  });
+  return getSingletonSarvamClient(apiKey, fetchFn);
 }
 
 /**
- * Builds up to 50 deduplicated keyterms (<= 64 chars each) from the live menu
- * + cafe defaults to bias Saaras v4 recognition toward Hello Pizza Cafe items.
+ * Sanitizes a menu item or category name before adding it as an STT keyterm:
+ * strips packaging/volume tokens (e.g. "Packaged Coke 250ml" -> skipped/cleaned)
+ * so Saaras v4 never hallucinates long SKU names on faint silence or room noise.
+ */
+function sanitizeKeyterm(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (/off[\s-]*hours/i.test(raw)) return null;
+  const cleaned = raw
+    .replace(/\b(packaged|bottled|canned|chilled|fresh)\b/gi, "")
+    .replace(/\b\d+\s*(ml|l|ltr|g|gm|kg|pcs?|pieces?)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || cleaned.length < 3 || cleaned.length > MAX_KEYTERM_LENGTH) return null;
+  // Avoid single super-generic words that bias silence/noise toward false item hits
+  if (/^(coke|cola|water|tea|ice|veg|dip)$/i.test(cleaned)) return null;
+  return cleaned;
+}
+
+/**
+ * Builds up to 50 deduplicated, noise-safe keyterms (<= 64 chars each) from the live menu
+ * + cafe defaults to bias Saaras v4 recognition toward Hello Pizza Cafe items
+ * without causing phantom SKU hallucinations on low-energy background audio.
  */
 export async function buildCafeSttKeyterms(): Promise<string[]> {
   const terms = new Set<string>();
   const addTerm = (value?: string | null) => {
-    if (!value) return;
-    const cleaned = value.trim().slice(0, MAX_KEYTERM_LENGTH);
+    const cleaned = sanitizeKeyterm(value);
     if (!cleaned || terms.size >= MAX_KEYTERMS) return;
     terms.add(cleaned);
   };
@@ -458,6 +528,25 @@ export async function transcribeAudio(
       };
     }
 
+    // Guard against phantom SKU hallucinations (e.g. "Packaged Coke 250ml" emitted on short noise/silence)
+    const isShortNoiseBurst =
+      typeof input.durationMs === "number" && input.durationMs < 1300;
+    if (
+      SUSPICIOUS_PACKAGED_KEYTERM_REGEX.test(transcript) &&
+      !ORDER_INTENT_VERB_REGEX.test(transcript) &&
+      (isShortNoiseBurst || confidence === undefined || confidence < 0.75)
+    ) {
+      return {
+        transcript: "",
+        empty: true,
+        lowConfidence: true,
+        languageCode: detectedLanguage,
+        ...(confidence !== undefined ? { confidence } : {}),
+        latencyMs,
+        modelUsed: model,
+      };
+    }
+
     if (confidence !== undefined && confidence < minConfidence) {
       return {
         transcript: "",
@@ -525,7 +614,9 @@ export async function transcribeAudio(
 export interface SynthesizeSpeechInput {
   text: string; // Already sanitized via sanitizeTextForTTS
   speaker?: string;
+  pitch?: number;
   pace?: number;
+  sampleRate?: 8000 | 16000 | 22050 | 24000;
   model?: SarvamAI.TextToSpeechModel;
   codec?: "mp3" | "wav";
   timeoutMs?: number;
@@ -537,6 +628,9 @@ export interface SynthesizeSpeechResult {
   audioBuffer: Buffer;
   contentType: "audio/mpeg" | "audio/wav";
   speakerUsed: string;
+  pitchUsed: number;
+  paceUsed: number;
+  sampleRateUsed: number;
   modelUsed: SarvamAI.TextToSpeechModel;
   latencyMs: number;
   requestId?: string;
@@ -554,9 +648,40 @@ export function resolveTtsModel(
 }
 
 export function resolveMascotSpeaker(override?: string): string {
-  const candidate =
+  const raw =
     override?.trim() || process.env.SARVAM_TTS_SPEAKER?.trim() || "";
-  return candidate || DEFAULT_MASCOT_SPEAKER;
+  if (!raw) return DEFAULT_MASCOT_SPEAKER;
+  // Normalize bare "shalini" to the verified bulbul:v4-flash persona ID
+  if (raw.toLowerCase() === "shalini") return "shalini_enhi_companion";
+  return raw;
+}
+
+export function resolveMascotPitch(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override)) {
+    return Math.max(-0.5, Math.min(0.5, Number(override.toFixed(2))));
+  }
+  const raw = process.env.SARVAM_TTS_PITCH?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(-0.5, Math.min(0.5, Number(parsed.toFixed(2))));
+    }
+  }
+  return DEFAULT_MASCOT_PITCH;
+}
+
+export function resolveMascotPace(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override)) {
+    return Math.max(0.5, Math.min(2.0, Number(override.toFixed(2))));
+  }
+  const raw = process.env.SARVAM_TTS_PACE?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(0.5, Math.min(2.0, Number(parsed.toFixed(2))));
+    }
+  }
+  return DEFAULT_MASCOT_PACE;
 }
 
 /**
@@ -570,7 +695,9 @@ export async function synthesizeSpeech(
   const apiKey = getSarvamApiKey(input.apiKey);
   const model = resolveTtsModel(input.model);
   const speaker = resolveMascotSpeaker(input.speaker);
-  const pace = Math.max(0.5, Math.min(2.0, input.pace ?? 1.0));
+  const pitch = resolveMascotPitch(input.pitch);
+  const pace = resolveMascotPace(input.pace);
+  const sampleRate = input.sampleRate ?? DEFAULT_MASCOT_SAMPLE_RATE;
   const codec = input.codec ?? "mp3";
   const contentType: "audio/mpeg" | "audio/wav" =
     codec === "wav" ? "audio/wav" : "audio/mpeg";
@@ -583,13 +710,15 @@ export async function synthesizeSpeech(
   }, timeoutMs);
 
   try {
+    // Verified live against bulbul:v4-flash: pitch=0 and speech_sample_rate=16000 with mp3 are accepted (HTTP 200).
     const ttsReq = {
       text: input.text,
       language_code: "hi-IN" as const,
       model,
       speaker: speaker as SarvamAI.TextToSpeechSpeaker,
+      pitch,
       pace,
-      speech_sample_rate: 22050 as const,
+      speech_sample_rate: sampleRate,
       output_audio_codec: codec,
     };
     const ttsOpts = {
@@ -622,6 +751,9 @@ export async function synthesizeSpeech(
       audioBuffer: Buffer.from(base64Audio, "base64"),
       contentType,
       speakerUsed: speaker,
+      pitchUsed: pitch,
+      paceUsed: pace,
+      sampleRateUsed: sampleRate,
       modelUsed: model,
       latencyMs: Date.now() - startedAt,
       ...(response.request_id ? { requestId: response.request_id } : {}),
