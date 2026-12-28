@@ -3,6 +3,7 @@ import { INDIAN_MOBILE_REGEX } from "./schemas";
 export interface NormalizedPhoneResult {
   normalized: string | null;
   isValid: boolean;
+  reason?: string;
   groupedForSpeech: string | null;
 }
 
@@ -127,7 +128,12 @@ function convertDevanagariNumerals(text: string): string {
  */
 export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult {
   if (!input || typeof input !== "string") {
-    return { normalized: null, isValid: false, groupedForSpeech: null };
+    return {
+      normalized: null,
+      isValid: false,
+      reason: "EMPTY_INPUT",
+      groupedForSpeech: null,
+    };
   }
 
   let cleaned = convertDevanagariNumerals(input.toLowerCase());
@@ -175,8 +181,31 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
     digits = digits.slice(1);
   }
 
+  if (!digits) {
+    return {
+      normalized: null,
+      isValid: false,
+      reason: "NO_DIGITS",
+      groupedForSpeech: null,
+    };
+  }
+
+  if (digits.length !== 10) {
+    return {
+      normalized: null,
+      isValid: false,
+      reason: `INVALID_LENGTH_${digits.length}`,
+      groupedForSpeech: null,
+    };
+  }
+
   if (!INDIAN_MOBILE_REGEX.test(digits)) {
-    return { normalized: null, isValid: false, groupedForSpeech: null };
+    return {
+      normalized: null,
+      isValid: false,
+      reason: "INVALID_PREFIX",
+      groupedForSpeech: null,
+    };
   }
 
   return {

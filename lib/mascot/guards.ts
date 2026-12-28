@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getISTDateTime } from "@/lib/utils/timeHelper";
 import type { MascotCartItemSnapshot } from "@/types/mascot";
 
@@ -206,6 +206,10 @@ interface ConfirmationEntry {
 }
 
 const usedConfirmationTokens = new Map<string, ConfirmationEntry>();
+const issuedConfirmationTokens = new Map<
+  string,
+  { sessionId: string; cartHash: string; issuedAt: number }
+>();
 const usedCartHashesBySession = new Map<string, { hash: string; usedAt: number }>();
 
 function pruneConfirmationEntries(now: number): void {
@@ -215,11 +219,43 @@ function pruneConfirmationEntries(now: number): void {
       usedConfirmationTokens.delete(token);
     }
   }
+  for (const [token, entry] of issuedConfirmationTokens.entries()) {
+    if (entry.issuedAt < cutoff) {
+      issuedConfirmationTokens.delete(token);
+    }
+  }
   for (const [key, entry] of usedCartHashesBySession.entries()) {
     if (entry.usedAt < cutoff) {
       usedCartHashesBySession.delete(key);
     }
   }
+}
+
+/**
+ * Issues a single-use confirmation token when the session enters FINAL_SUMMARY.
+ */
+export function issueConfirmationToken(
+  sessionId: string,
+  cartHash: string
+): string {
+  const now = Date.now();
+  pruneConfirmationEntries(now);
+  const token = `cfm_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  issuedConfirmationTokens.set(token, { sessionId, cartHash, issuedAt: now });
+  return token;
+}
+
+export function isIssuedConfirmationTokenValid(
+  token: string,
+  sessionId: string,
+  cartHash: string
+): boolean {
+  const now = Date.now();
+  pruneConfirmationEntries(now);
+  if (usedConfirmationTokens.has(token)) return false;
+  const entry = issuedConfirmationTokens.get(token);
+  if (!entry) return false;
+  return entry.sessionId === sessionId && entry.cartHash === cartHash;
 }
 
 export function computeCartHash(cartSnapshot: MascotCartItemSnapshot[]): string {

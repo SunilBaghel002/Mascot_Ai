@@ -145,22 +145,30 @@ export type MenuContextItem = {
   categoryId: string;
   categorySlug: string;
   name: string;
-  description?: string;
   isVeg: boolean;
   isBestSeller: boolean;
   basePrice: number;
   displayPrice: number;
   originalDisplayPrice: number;
   hasCustomization: boolean;
+  requiresCustomization: boolean;
   optionsSource: "db" | "fallback" | "none";
   discount?: MenuContextDiscountInfo;
   variants: MenuContextVariant[];
   addOns: MenuContextAddOn[];
 };
 
+export type UnavailableItemMeta = {
+  name: string;
+  categorySlug: string;
+  reason: "unavailable" | "off_schedule";
+};
+
 export type LiveMenuContext = {
   categories: MenuContextCategory[];
+  offScheduleCategories: MenuContextCategory[];
   items: MenuContextItem[];
+  unavailableItems: UnavailableItemMeta[];
   synonyms: typeof synonyms;
   istTimestamp: {
     dateStr: string;
@@ -170,6 +178,8 @@ export type LiveMenuContext = {
     minute: number;
     greeting: "Good Morning" | "Good Afternoon" | "Good Evening";
   };
+  estimatedTokens: number;
+  cacheHit: boolean;
   cachedAt: string;
   expiresAt: string;
   updatedAt: string;
@@ -301,7 +311,7 @@ function isDummyPickupItem(name: string, basePrice: number): boolean {
 async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
   const ist = getISTDateTime();
 
-  const [categories, rawItems, discountRules] = await Promise.all([
+  const [categories, rawItems, rawUnavailableItems, discountRules] = await Promise.all([
     prisma.category.findMany({
       where: { isActive: true },
       orderBy: { displayOrder: "asc" },
@@ -327,8 +337,6 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
         id: true,
         categoryId: true,
         name: true,
-        description: true,
-        shortDescription: true,
         basePrice: true,
         itemType: true,
         isBestSeller: true,
@@ -368,6 +376,21 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       },
       orderBy: [{ displayOrder: "asc" }, { name: "asc" }],
     }),
+    prisma.menuItem.findMany({
+      where: {
+        isAvailable: false,
+        NOT: [
+          { name: { equals: "pickup", mode: "insensitive" } },
+          { name: { equals: "pick up", mode: "insensitive" } },
+        ],
+      },
+      select: {
+        name: true,
+        basePrice: true,
+        category: { select: { slug: true } },
+      },
+      orderBy: { name: "asc" },
+    }),
     prisma.cloudDiscountRule.findMany({
       where: { isActive: true },
       select: {
@@ -385,26 +408,44 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
     }),
   ]);
 
-  // 1. Filter categories active right now in IST
-  const activeCategories: MenuContextCategory[] = categories
-    .filter((c) =>
-      isScheduleActive(c.applicableDays, c.timeSlots, c.startTime, c.endTime)
-    )
-    .map((c) => ({
-      id: c.id,
-      name: c.name,
-      slug: c.slug,
-    }));
+  // 1. Split active categories into on-schedule vs off-schedule (IST)
+  const activeCategories: MenuContextCategory[] = [];
+  const offScheduleCategories: MenuContextCategory[] = [];
+  for (const c of categories) {
+    const entry: MenuContextCategory = { id: c.id, name: c.name, slug: c.slug };
+    if (isScheduleActive(c.applicableDays, c.timeSlots, c.startTime, c.endTime)) {
+      activeCategories.push(entry);
+    } else {
+      offScheduleCategories.push(entry);
+    }
+  }
 
   const activeCategoryIds = new Set(activeCategories.map((c) => c.id));
+  const offScheduleCategoryIds = new Set(offScheduleCategories.map((c) => c.id));
+  const unavailableItems: UnavailableItemMeta[] = rawUnavailableItems
+    .filter((i) => !isDummyPickupItem(i.name, Number(i.basePrice)))
+    .map((i) => ({
+      name: i.name,
+      categorySlug: i.category.slug,
+      reason: "unavailable" as const,
+    }));
 
-  // 2. Transform items, exclude dummy "pickup" items and off-schedule categories
+  // 2. Transform items, exclude dummy "pickup" items and track off-schedule items
   const transformedItems: MenuContextItem[] = [];
   for (const item of rawItems) {
-    if (!activeCategoryIds.has(item.categoryId)) continue;
-
     const basePriceNum = Number(item.basePrice);
     if (isDummyPickupItem(item.name, basePriceNum)) continue;
+
+    if (!activeCategoryIds.has(item.categoryId)) {
+      if (offScheduleCategoryIds.has(item.categoryId)) {
+        unavailableItems.push({
+          name: item.name,
+          categorySlug: item.category.slug,
+          reason: "off_schedule",
+        });
+      }
+      continue;
+    }
 
     const discountRule = findActiveDiscountRule(item.id, discountRules, ist);
     const discountInfo: MenuContextDiscountInfo | undefined = discountRule
@@ -487,22 +528,20 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       ? defaultVariant.price
       : applyDiscount(basePriceNum, discountRule);
 
-    const shortDesc = (item.shortDescription || item.description || "")
-      .trim()
-      .slice(0, 120);
+    const requiresCustomization = variants.length > 1 || addOns.length > 0;
 
     transformedItems.push({
       id: item.id,
       categoryId: item.categoryId,
       categorySlug: item.category.slug,
       name: item.name,
-      ...(shortDesc ? { description: shortDesc } : {}),
       isVeg: item.itemType === "VEG",
       isBestSeller: item.isBestSeller,
       basePrice: basePriceNum,
       displayPrice,
       originalDisplayPrice,
       hasCustomization: variants.length > 0 || addOns.length > 0,
+      requiresCustomization,
       optionsSource,
       ...(discountInfo ? { discount: discountInfo } : {}),
       variants,
@@ -525,9 +564,11 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
   const cachedAt = now.toISOString();
   const expiresAt = new Date(now.getTime() + MENU_CONTEXT_TTL_MS).toISOString();
 
-  return {
+  const ctx: LiveMenuContext = {
     categories: activeCategories,
+    offScheduleCategories,
     items: finalItems,
+    unavailableItems,
     synonyms,
     istTimestamp: {
       dateStr: ist.dateStr,
@@ -537,22 +578,45 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       minute: ist.minute,
       greeting: getISTGreeting(ist.hour),
     },
+    estimatedTokens: 0,
+    cacheHit: false,
     cachedAt,
     expiresAt,
     updatedAt: cachedAt,
   };
+
+  ctx.estimatedTokens = Math.ceil(formatMenuForPrompt(ctx).length / 4);
+  return ctx;
+}
+
+/**
+ * Fast item lookup helper for Layer 4 deterministic validation.
+ */
+export function lookupMenuItem(
+  ctx: LiveMenuContext,
+  menuItemId: string
+): MenuContextItem | undefined {
+  return ctx.items.find((item) => item.id === menuItemId);
 }
 
 /**
  * Loads the live PostgreSQL menu context with a 60-second in-memory TTL cache
- * and in-flight request deduplication.
+ * and in-flight request deduplication (stampede protection).
  */
 export async function getLiveMenuContext(
   forceRefresh = false
 ): Promise<LiveMenuContext> {
   const now = Date.now();
-  if (!forceRefresh && cacheState && cacheState.expiresAtMs > now) {
-    return cacheState.data;
+  const currentIst = getISTDateTime();
+
+  if (
+    !forceRefresh &&
+    cacheState &&
+    cacheState.expiresAtMs > now &&
+    cacheState.data.istTimestamp.dateStr === currentIst.dateStr &&
+    cacheState.data.istTimestamp.hour === currentIst.hour
+  ) {
+    return { ...cacheState.data, cacheHit: true };
   }
 
   if (!forceRefresh && inFlightPromise) {
@@ -565,7 +629,7 @@ export async function getLiveMenuContext(
         data,
         expiresAtMs: Date.now() + MENU_CONTEXT_TTL_MS,
       };
-      return data;
+      return { ...data, cacheHit: false };
     })
     .finally(() => {
       inFlightPromise = null;
@@ -583,58 +647,64 @@ export function invalidateMenuContextCache(): void {
 }
 
 /**
- * Produces a compact token-efficient menu snapshot string for the Gemini system prompt.
+ * Produces an ultra-compact token-efficient menu string (~1,000-2,500 tokens max)
+ * for the Gemini system prompt, including [NO_OPTIONS] flags and off-schedule/unavailable names.
  */
 export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
-  const compactCategories = menuContext.categories.map((c) => ({
-    id: c.id,
-    name: c.name,
-    slug: c.slug,
-  }));
+  const catLine = menuContext.categories
+    .map((c) => `${c.slug}:${c.name}`)
+    .join(" | ");
 
-  const compactItems = menuContext.items.map((item) => ({
-    id: item.id,
-    cat: item.categorySlug,
-    name: item.name,
-    veg: item.isVeg,
-    ...(item.isBestSeller ? { best: true } : {}),
-    price: item.displayPrice,
-    ...(item.discount
-      ? {
-          orig: item.originalDisplayPrice,
-          disc:
-            item.discount.type === "percentage"
-              ? `${item.discount.value}%`
-              : `₹${item.discount.value}`,
-        }
-      : {}),
-    custom: item.hasCustomization,
-    ...(item.variants.length > 0
-      ? {
-          v: item.variants.map((v) => ({
-            id: v.id,
-            n: v.name,
-            p: v.price,
-            ...(v.isDefault ? { def: true } : {}),
-          })),
-        }
-      : {}),
-    ...(item.addOns.length > 0
-      ? {
-          a: item.addOns.map((a) => ({
-            id: a.id,
-            n: a.name,
-            p: a.price,
-            ...(a.variantName ? { vn: a.variantName } : {}),
-          })),
-        }
-      : {}),
-  }));
+  const itemLines = menuContext.items.map((item) => {
+    const tag = `${item.isVeg ? "V" : "NV"}${item.isBestSeller ? ",BEST" : ""}`;
+    const disc = item.discount
+      ? ` (orig ₹${item.originalDisplayPrice}, ${
+          item.discount.type === "percentage"
+            ? `${item.discount.value}%OFF`
+            : `₹${item.discount.value}OFF`
+        })`
+      : "";
 
-  return JSON.stringify({
-    ist: `${menuContext.istTimestamp.dateStr} ${menuContext.istTimestamp.timeStr}`,
-    greeting: menuContext.istTimestamp.greeting,
-    categories: compactCategories,
-    items: compactItems,
+    if (!item.requiresCustomization && item.variants.length === 0) {
+      return `- [${item.categorySlug}] ${item.name} | id=${item.id} | ${tag} | ₹${item.displayPrice}${disc} [NO_OPTIONS]`;
+    }
+
+    const vPart =
+      item.variants.length > 0
+        ? ` | sizes:${item.variants
+            .map((v) => `${v.name}=${v.id}:₹${v.price}`)
+            .join(",")}`
+        : ` | ₹${item.displayPrice}`;
+    const aPart =
+      item.addOns.length > 0
+        ? ` | addons:${item.addOns
+            .map(
+              (a) =>
+                `${a.name}${a.variantName ? `@${a.variantName}` : ""}=${a.id}:₹${a.price}`
+            )
+            .join(",")}`
+        : "";
+    const optFlag = !item.requiresCustomization ? " [NO_OPTIONS]" : "";
+
+    return `- [${item.categorySlug}] ${item.name} | id=${item.id} | ${tag}${disc}${vPart}${aPart}${optFlag}`;
   });
+
+  const unavailLine =
+    menuContext.unavailableItems.length > 0
+      ? `\nUNAVAILABLE_OR_OFF_SCHEDULE: ${menuContext.unavailableItems
+          .map((u) => `${u.name}(${u.reason})`)
+          .join(", ")}`
+      : "";
+
+  const offCatLine =
+    menuContext.offScheduleCategories.length > 0
+      ? `\nOFF_SCHEDULE_CATEGORIES: ${menuContext.offScheduleCategories
+          .map((c) => c.name)
+          .join(", ")}`
+      : "";
+
+  return `IST: ${menuContext.istTimestamp.dateStr} ${menuContext.istTimestamp.timeStr} (${menuContext.istTimestamp.greeting})
+CATEGORIES: ${catLine}
+ITEMS:
+${itemLines.join("\n")}${offCatLine}${unavailLine}`;
 }

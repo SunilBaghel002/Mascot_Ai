@@ -39,6 +39,8 @@ export async function GET(request: NextRequest) {
       headers: {
         "Cache-Control": "public, s-maxage=60, stale-while-revalidate=30",
         "X-Menu-Cache-At": menuContext.cachedAt,
+        "X-Menu-Cache": menuContext.cacheHit ? "HIT" : "MISS",
+        "X-Menu-Estimated-Tokens": String(menuContext.estimatedTokens),
       },
     });
   } catch (error) {
