@@ -1,8 +1,8 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, Mic, Play, Square, Upload, Sparkles } from "lucide-react";
+import { ArrowLeft, Mic, Play, Square, Upload, Sparkles, Volume2, VolumeX } from "lucide-react";
 import {
   MASCOT_MOOD_INDEX,
   type MascotCartItemSnapshot,
@@ -60,22 +60,75 @@ export default function MascotPreviewPage() {
   const [customerPhone, setCustomerPhone] = useState("9876543210");
   const [deliveryAddress, setDeliveryAddress] = useState("");
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [isMuted, setIsMuted] = useState(false);
+  const [speakingLabel, setSpeakingLabel] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const {
     mouthOpen,
     setMouthOpen,
     isPlaying,
+    unlockAudioContext,
     attachAudioElement,
-    startSimulatedSpeech,
     stopLipSync,
   } = useAudioLipSync();
 
   const moodMeta = MASCOT_MOOD_MAP[mood];
 
+  const stopAudioOnly = () => {
+    const el = audioRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    stopLipSync();
+    setSpeakingLabel(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      stopLipSync();
+    };
+  }, [stopLipSync]);
+
+  const playAudioUrl = async (url: string, label: string) => {
+    if (isMuted) return;
+    const el = audioRef.current;
+    if (!el) return;
+    try {
+      stopAudioOnly();
+      await unlockAudioContext();
+      el.src = url;
+      el.currentTime = 0;
+      setSpeakingLabel(label);
+      await el.play();
+      await attachAudioElement(el);
+    } catch {
+      setSpeakingLabel(null);
+      stopLipSync();
+    }
+  };
+
+  const playMoodSample = (targetMood: MascotMood) => {
+    const meta = MASCOT_MOOD_MAP[targetMood];
+    void playAudioUrl(meta.sampleAudioUrl, meta.label);
+  };
+
+  const selectMood = (nextMood: MascotMood, shouldSpeak = autoSpeak) => {
+    setMood(nextMood);
+    if (shouldSpeak && !isMuted) {
+      playMoodSample(nextMood);
+    } else if (isPlaying) {
+      stopAudioOnly();
+    }
+  };
+
   const handleSimulateSpeech = () => {
-    setMood("speaking");
-    startSimulatedSpeech(4000);
+    playMoodSample(mood);
   };
 
   const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -87,20 +140,13 @@ export default function MascotPreviewPage() {
   };
 
   const handlePlayUploadedAudio = async () => {
-    const el = audioRef.current;
-    if (!el || !audioUrl) return;
+    if (!audioUrl) return;
     setMood("speaking");
-    await attachAudioElement(el);
-    await el.play();
+    await playAudioUrl(audioUrl, "Uploaded Audio");
   };
 
   const handleStopAudio = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-    }
-    stopLipSync();
-    setMood("idle");
+    stopAudioOnly();
   };
 
   return (
@@ -160,10 +206,20 @@ export default function MascotPreviewPage() {
               <p className="text-xs text-warm-500">{moodMeta.description}</p>
             </div>
 
-            <div className="rounded-2xl bg-warm-50 border border-warm-200 p-3 text-left">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-warm-400 mb-1">
-                Sample Hindi Reply
-              </p>
+            <div className="rounded-2xl bg-warm-50 border border-warm-200 p-3 text-left space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-warm-400">
+                  Sample Hindi Reply
+                </p>
+                <button
+                  type="button"
+                  onClick={isPlaying ? handleStopAudio : () => playMoodSample(mood)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary text-white text-[10px] font-extrabold hover:bg-[#cc1530] transition-colors cursor-pointer"
+                >
+                  {isPlaying ? <Square className="w-2.5 h-2.5" /> : <Volume2 className="w-3 h-3" />}
+                  {isPlaying && speakingLabel ? `Stop (${speakingLabel})` : "Listen in Hindi"}
+                </button>
+              </div>
               <p className="text-sm font-semibold text-warm-900 leading-snug">
                 {moodMeta.sampleCaption}
               </p>
@@ -206,7 +262,7 @@ export default function MascotPreviewPage() {
                   <button
                     key={item.mood}
                     type="button"
-                    onClick={() => setMood(item.mood)}
+                    onClick={() => selectMood(item.mood)}
                     className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
                       active
                         ? "bg-primary text-white border-primary shadow-md"
@@ -250,7 +306,24 @@ export default function MascotPreviewPage() {
                 className="px-4 py-2.5 rounded-xl bg-warm-900 text-white text-xs font-extrabold flex items-center gap-1.5 hover:bg-black cursor-pointer"
               >
                 {isPlaying ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                {isPlaying ? "Stop" : "Simulate Hindi Speech"}
+                {isPlaying ? "Stop" : "Play Hindi Voice"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoSpeak;
+                  setAutoSpeak(next);
+                  if (!next) stopAudioOnly();
+                }}
+                className={`px-4 py-2.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border cursor-pointer ${
+                  autoSpeak
+                    ? "bg-success/10 text-success border-success/30"
+                    : "bg-warm-100 text-warm-600 border-warm-200"
+                }`}
+              >
+                {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                {autoSpeak ? "Auto-Speak: ON" : "Auto-Speak: OFF"}
               </button>
 
               <button
@@ -293,7 +366,7 @@ export default function MascotPreviewPage() {
               )}
             </div>
 
-            {audioUrl && <audio ref={audioRef} src={audioUrl} onEnded={handleStopAudio} />}
+            <audio ref={audioRef} onEnded={handleStopAudio} className="hidden" />
           </div>
 
           {/* Summary & Customer Form Preview */}
@@ -343,18 +416,22 @@ export default function MascotPreviewPage() {
         hasCartItems={false}
         isOpen={overlayOpen}
         onClick={() => {
-          setMood("greeting");
           setOverlayOpen(true);
+          selectMood("greeting", true);
         }}
       />
 
       <MascotOverlay
         isOpen={overlayOpen}
-        onClose={() => setOverlayOpen(false)}
+        onClose={() => {
+          setOverlayOpen(false);
+          stopAudioOnly();
+        }}
         mood={mood}
         mouthOpen={mouthOpen}
         isMicActive={isMicActive}
         isRecording={isMicActive}
+        isMuted={isMuted}
         userTranscript={userTranscript}
         mascotReply={moodMeta.sampleCaption}
         quickChips={SAMPLE_CHIPS}
@@ -376,7 +453,7 @@ export default function MascotPreviewPage() {
                 items={SAMPLE_CART}
                 orderType={orderType}
                 isDryRun
-                onConfirmOrder={() => setMood("order_confirmed")}
+                onConfirmOrder={() => selectMood("order_confirmed", true)}
               />
             </div>
           ) : undefined
@@ -385,23 +462,28 @@ export default function MascotPreviewPage() {
           const next = !isMicActive;
           setIsMicActive(next);
           if (next) {
-            setMood("listening");
+            selectMood("listening", false);
           } else {
-            handleSimulateSpeech();
+            selectMood("speaking", true);
           }
+        }}
+        onToggleMute={() => {
+          const next = !isMuted;
+          setIsMuted(next);
+          if (next) stopAudioOnly();
         }}
         onSelectChip={(chip) => {
           setUserTranscript(chip.value);
           if (chip.id === "checkout") {
             setShowSummaryPreview(true);
-            setMood("speaking");
+            selectMood("speaking", true);
           } else {
-            setMood("happy_cart");
+            selectMood("happy_cart", true);
           }
         }}
         onSubmitText={(text) => {
           setUserTranscript(text);
-          handleSimulateSpeech();
+          selectMood("speaking", true);
         }}
       />
     </div>
