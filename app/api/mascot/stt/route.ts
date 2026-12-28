@@ -9,6 +9,7 @@ import {
   SarvamSttError,
   transcribeAudio,
 } from "@/lib/mascot/sarvamClient";
+import { logMascotEvent } from "@/lib/mascot/telemetry";
 
 export const dynamic = "force-dynamic";
 
@@ -150,6 +151,11 @@ export async function POST(request: NextRequest) {
     });
 
     if (result.empty) {
+      logMascotEvent({
+        eventType: "stt",
+        emptyTranscript: true,
+        latencyMs: { sttMs: result.latencyMs, totalMs: Date.now() - startedAt },
+      });
       return NextResponse.json(
         {
           transcript: "",
@@ -160,6 +166,12 @@ export async function POST(request: NextRequest) {
         { status: 200 }
       );
     }
+
+    logMascotEvent({
+      eventType: "stt",
+      emptyTranscript: false,
+      latencyMs: { sttMs: result.latencyMs, totalMs: Date.now() - startedAt },
+    });
 
     return NextResponse.json(
       {
@@ -174,6 +186,12 @@ export async function POST(request: NextRequest) {
     );
   } catch (error) {
     if (error instanceof SarvamSttError) {
+      const latencyMs = Date.now() - startedAt;
+      logMascotEvent({
+        eventType: "stt",
+        errorCode: error.errorCode,
+        latencyMs: { sttMs: latencyMs, totalMs: latencyMs },
+      });
       console.error(
         `[Mascot STT] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
@@ -181,12 +199,18 @@ export async function POST(request: NextRequest) {
         {
           errorCode: error.errorCode,
           message: error.message,
-          latencyMs: Date.now() - startedAt,
+          latencyMs,
         },
         { status: error.httpStatus }
       );
     }
 
+    const latencyMs = Date.now() - startedAt;
+    logMascotEvent({
+      eventType: "stt",
+      errorCode: "NETWORK_ERROR",
+      latencyMs: { sttMs: latencyMs, totalMs: latencyMs },
+    });
     console.error(
       "[Mascot STT] Unexpected error:",
       error instanceof Error ? error.message : "Unknown error"
@@ -195,7 +219,7 @@ export async function POST(request: NextRequest) {
       {
         errorCode: "NETWORK_ERROR",
         message: "Failed to transcribe audio.",
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
       },
       { status: 500 }
     );

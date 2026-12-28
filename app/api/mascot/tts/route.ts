@@ -12,6 +12,7 @@ import {
   SarvamSttError,
   synthesizeSpeech,
 } from "@/lib/mascot/sarvamClient";
+import { logMascotEvent } from "@/lib/mascot/telemetry";
 
 export const dynamic = "force-dynamic";
 
@@ -98,6 +99,12 @@ export async function POST(request: NextRequest) {
   if (greetingEligible) {
     const cached = getCachedGreeting(sanitizedText, speaker, pace);
     if (cached) {
+      const latencyMs = Date.now() - startedAt;
+      logMascotEvent({
+        eventType: "tts",
+        cacheHit: true,
+        latencyMs: { ttsMs: latencyMs, totalMs: latencyMs },
+      });
       return new NextResponse(new Uint8Array(cached.audioBuffer), {
         status: 200,
         headers: {
@@ -106,7 +113,7 @@ export async function POST(request: NextRequest) {
           "Cache-Control": "public, max-age=86400",
           "X-Mascot-Cache": "HIT",
           "X-Mascot-Sanitized-Length": String(sanitizedText.length),
-          "X-Mascot-Latency-Ms": String(Date.now() - startedAt),
+          "X-Mascot-Latency-Ms": String(latencyMs),
         },
       });
     }
@@ -131,6 +138,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    logMascotEvent({
+      eventType: "tts",
+      cacheHit: false,
+      latencyMs: { ttsMs: result.latencyMs, totalMs: Date.now() - startedAt },
+    });
+
     return new NextResponse(new Uint8Array(result.audioBuffer), {
       status: 200,
       headers: {
@@ -144,6 +157,12 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     if (error instanceof SarvamSttError) {
+      const latencyMs = Date.now() - startedAt;
+      logMascotEvent({
+        eventType: "tts",
+        errorCode: error.errorCode,
+        latencyMs: { ttsMs: latencyMs, totalMs: latencyMs },
+      });
       console.error(
         `[Mascot TTS] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
@@ -151,12 +170,18 @@ export async function POST(request: NextRequest) {
         {
           errorCode: error.errorCode,
           message: error.message,
-          latencyMs: Date.now() - startedAt,
+          latencyMs,
         },
         { status: error.httpStatus }
       );
     }
 
+    const latencyMs = Date.now() - startedAt;
+    logMascotEvent({
+      eventType: "tts",
+      errorCode: "NETWORK_ERROR",
+      latencyMs: { ttsMs: latencyMs, totalMs: latencyMs },
+    });
     console.error(
       "[Mascot TTS] Unexpected error:",
       error instanceof Error ? error.message : "Unknown error"
@@ -165,7 +190,7 @@ export async function POST(request: NextRequest) {
       {
         errorCode: "NETWORK_ERROR",
         message: "Unable to synthesize speech right now.",
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
       },
       { status: 500 }
     );
