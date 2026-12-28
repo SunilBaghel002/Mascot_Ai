@@ -11,6 +11,9 @@ export const MAX_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MIN_AUDIO_DURATION_MS = 300; // 0.3s
 export const MAX_AUDIO_DURATION_MS = 30_000; // 30s
 export const STT_TIMEOUT_MS = 10_000; // 10s
+export const TTS_TIMEOUT_MS = 10_000; // 10s
+export const DEFAULT_TTS_MODEL: SarvamAI.TextToSpeechModel = "bulbul:v4-flash";
+export const DEFAULT_MASCOT_SPEAKER = "shubh_enhi_ads";
 const MAX_KEYTERMS = 50;
 const MAX_KEYTERM_LENGTH = 64;
 
@@ -370,6 +373,148 @@ export async function transcribeAudio(
       "NETWORK_ERROR",
       502,
       "Unable to reach speech recognition service right now."
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── Text-to-Speech (Bulbul V4 Flash) ──
+
+export interface SynthesizeSpeechInput {
+  text: string; // Already sanitized via sanitizeTextForTTS
+  speaker?: string;
+  pace?: number;
+  model?: SarvamAI.TextToSpeechModel;
+  codec?: "mp3" | "wav";
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+  apiKey?: string;
+}
+
+export interface SynthesizeSpeechResult {
+  audioBuffer: Buffer;
+  contentType: "audio/mpeg" | "audio/wav";
+  speakerUsed: string;
+  modelUsed: SarvamAI.TextToSpeechModel;
+  latencyMs: number;
+  requestId?: string;
+}
+
+export function resolveTtsModel(
+  override?: SarvamAI.TextToSpeechModel
+): SarvamAI.TextToSpeechModel {
+  if (override) return override;
+  const envModel = process.env.SARVAM_TTS_MODEL?.trim();
+  if (envModel === "bulbul:v3" || envModel === "bulbul:v4-flash") {
+    return envModel;
+  }
+  return DEFAULT_TTS_MODEL;
+}
+
+export function resolveMascotSpeaker(override?: string): string {
+  const candidate =
+    override?.trim() || process.env.SARVAM_TTS_SPEAKER?.trim() || "";
+  return candidate || DEFAULT_MASCOT_SPEAKER;
+}
+
+/**
+ * Synthesizes natural Hindi/Hinglish speech using Sarvam Bulbul V4 Flash.
+ * Returns MP3 (`audio/mpeg`) by default for reliable iOS Safari & Android Chrome playback.
+ */
+export async function synthesizeSpeech(
+  input: SynthesizeSpeechInput
+): Promise<SynthesizeSpeechResult> {
+  const startedAt = Date.now();
+  const apiKey = getSarvamApiKey(input.apiKey);
+  const model = resolveTtsModel(input.model);
+  const speaker = resolveMascotSpeaker(input.speaker);
+  const pace = Math.max(0.5, Math.min(2.0, input.pace ?? 1.0));
+  const codec = input.codec ?? "mp3";
+  const contentType: "audio/mpeg" | "audio/wav" =
+    codec === "wav" ? "audio/wav" : "audio/mpeg";
+  const timeoutMs = input.timeoutMs ?? TTS_TIMEOUT_MS;
+
+  const client = createSarvamClient(apiKey, input.fetchFn);
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Sarvam TTS timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    const response = await client.textToSpeech.convert(
+      {
+        text: input.text,
+        language_code: "hi-IN",
+        model,
+        speaker: speaker as SarvamAI.TextToSpeechSpeaker,
+        pace,
+        speech_sample_rate: 22050,
+        output_audio_codec: codec,
+      },
+      {
+        abortSignal: controller.signal,
+        timeoutInSeconds: Math.ceil(timeoutMs / 1000),
+        maxRetries: 0,
+      }
+    );
+
+    const base64Audio = response.audios?.[0];
+    if (!base64Audio) {
+      throw new SarvamSttError(
+        "NETWORK_ERROR",
+        502,
+        "Speech synthesis returned empty audio."
+      );
+    }
+
+    return {
+      audioBuffer: Buffer.from(base64Audio, "base64"),
+      contentType,
+      speakerUsed: speaker,
+      modelUsed: model,
+      latencyMs: Date.now() - startedAt,
+      ...(response.request_id ? { requestId: response.request_id } : {}),
+    };
+  } catch (error) {
+    if (error instanceof SarvamSttError) throw error;
+
+    if (controller.signal.aborted || isAbortOrTimeoutError(error)) {
+      throw new SarvamSttError(
+        "NETWORK_ERROR",
+        504,
+        "Speech synthesis timed out. Please try again."
+      );
+    }
+
+    if (error instanceof SarvamAIError) {
+      if (error.statusCode === 402) {
+        throw new SarvamSttError(
+          "SARVAM_QUOTA_EXCEEDED",
+          402,
+          "Voice synthesis quota has been exhausted."
+        );
+      }
+      if (error.statusCode === 429) {
+        throw new SarvamSttError(
+          "GEMINI_RATE_LIMITED",
+          429,
+          "Voice synthesis is temporarily busy. Please retry."
+        );
+      }
+      if (error.statusCode === 400 || error.statusCode === 422) {
+        throw new SarvamSttError(
+          "VALIDATION_FAILED",
+          400,
+          "Unable to synthesize the provided text or voice configuration."
+        );
+      }
+    }
+
+    throw new SarvamSttError(
+      "NETWORK_ERROR",
+      502,
+      "Unable to reach speech synthesis service right now."
     );
   } finally {
     clearTimeout(timer);
