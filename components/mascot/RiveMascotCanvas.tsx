@@ -1,0 +1,76 @@
+"use client";
+
+import { useEffect } from "react";
+import { useRive, useStateMachineInput, Layout, Fit, Alignment } from "@rive-app/react-canvas";
+import { MASCOT_MOOD_INDEX, type MascotMood } from "@/types/mascot";
+
+const ARTBOARD_NAME = "HelloPizzaMascot";
+const STATE_MACHINE_NAME = "MascotStateMachine";
+
+interface RiveMascotCanvasProps {
+  src: string;
+  mood: MascotMood;
+  mouthOpen: number;
+  isMicActive: boolean;
+  onLoadError?: () => void;
+  className?: string;
+}
+
+export default function RiveMascotCanvas({
+  src,
+  mood,
+  mouthOpen,
+  isMicActive,
+  onLoadError,
+  className = "",
+}: RiveMascotCanvasProps) {
+  const { rive, RiveComponent } = useRive({
+    src,
+    artboard: ARTBOARD_NAME,
+    stateMachines: STATE_MACHINE_NAME,
+    autoplay: true,
+    layout: new Layout({
+      fit: Fit.Contain,
+      alignment: Alignment.Center,
+    }),
+    onLoadError: () => {
+      onLoadError?.();
+    },
+  });
+
+  const moodInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "mood");
+  const mouthInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "mouthOpen");
+  const micInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "isMicActive");
+  const waveInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "wave");
+  const celebrateInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "celebrate");
+
+  useEffect(() => {
+    if (moodInput) {
+      moodInput.value = MASCOT_MOOD_INDEX[mood];
+    }
+    if (mood === "greeting" && waveInput) {
+      waveInput.fire();
+    }
+    if ((mood === "happy_cart" || mood === "order_confirmed") && celebrateInput) {
+      celebrateInput.fire();
+    }
+  }, [mood, moodInput, waveInput, celebrateInput]);
+
+  useEffect(() => {
+    if (mouthInput) {
+      mouthInput.value = Math.max(0, Math.min(100, mouthOpen));
+    }
+  }, [mouthOpen, mouthInput]);
+
+  useEffect(() => {
+    if (micInput) {
+      micInput.value = isMicActive;
+    }
+  }, [isMicActive, micInput]);
+
+  return (
+    <div className={`relative w-full h-full ${className}`}>
+      <RiveComponent className="w-full h-full" />
+    </div>
+  );
+}
