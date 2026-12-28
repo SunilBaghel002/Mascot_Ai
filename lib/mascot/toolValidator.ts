@@ -81,14 +81,30 @@ const PROMPT_INJECTION_REGEX =
   /(ignore\s+(all\s+)?(previous|prior)\s+instructions|system\s+prompt|developer\s+mode|jailbreak|free\s+pizza|100%\s*off|90%\s*off|\b0\s*rupaye?\b|muft\s+mein)/i;
 
 const NEGATIVE_INTENT_REGEX =
-  /(nahi|nahin|cancel|mat\s+karo|rehne\s+do|galat|wrong|no\b|नहीं|कैंसल|मत\s+करो|गलत|रहने\s+दो)/i;
+  /(nahi|nahin|cancel|mat\s+karo|rehne\s+do|galat|wrong|\bno\b|नहीं|कैंसल|मत\s+करो|गलत|रहने\s+दो)/i;
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function hasExplicitConfirmIntent(transcript: string): boolean {
   const lower = transcript.trim().toLowerCase();
   if (!lower || NEGATIVE_INTENT_REGEX.test(lower)) return false;
 
+  // Reject edit/add/browse phrases so words like "Coke" ("ok") or "chahiye"/"hata" ("ha")
+  // can NEVER falsely trigger order confirmation!
+  if (/(add\s*kar|bhi\s+add|aur\s+item|hata\s*do|remove|update|change|edit|badl|dikhao|ऐड\s*कर|हटा\s*दो|दिखाओ)/i.test(lower)) {
+    return false;
+  }
+
   const confirmWords = synonyms.intents.confirm ?? [];
-  return confirmWords.some((phrase) => lower.includes(phrase.toLowerCase()));
+  return confirmWords.some((phrase) => {
+    const p = phrase.trim().toLowerCase();
+    if (!p) return false;
+    // Match whole word / phrase boundaries (works for both ASCII and Devanagari!)
+    const re = new RegExp(`(?:^|[\\s,.;:!?।])${escapeRegex(p)}(?:$|[\\s,.;:!?।])`, "i");
+    return re.test(lower);
+  });
 }
 
 export function detectPromptInjection(transcript: string): boolean {
@@ -312,9 +328,14 @@ export function validateAndSanitizeToolCalls(params: {
           break;
         }
 
-        // Required variant check: if item has DB/fallback variants, require a valid matching variantId
+        // Variant check:
+        // - 0 variants -> direct add
+        // - 1 variant  -> auto-select that sole variant (NEVER ask "which size?" for 1 size!)
+        // - 2+ variants -> require a matching variantId or rewrite into openItemOptions
         let selectedVariant: MenuContextItem["variants"][number] | undefined;
-        if (item.variants.length > 0) {
+        if (item.variants.length === 1) {
+          selectedVariant = item.variants[0];
+        } else if (item.variants.length > 1) {
           const requestedVariantId =
             typeof args.variantId === "string" ? args.variantId : "";
           const requestedVariantName =
@@ -515,6 +536,7 @@ export function validateAndSanitizeToolCalls(params: {
 
       case "setCustomerInfo": {
         let normalizedPhone: string | undefined;
+        let phoneIsChanged = false;
         if (typeof args.phone === "string" && args.phone.trim()) {
           const phoneResult = normalizeHindiPhoneNumber(args.phone);
           if (!phoneResult.isValid || !phoneResult.normalized) {
@@ -526,21 +548,52 @@ export function validateAndSanitizeToolCalls(params: {
             break;
           }
           normalizedPhone = phoneResult.normalized;
+          phoneIsChanged = normalizedPhone !== customerContext.phone;
           effectivePhone = normalizedPhone;
         }
 
         const rawOrderType =
           typeof args.orderType === "string" ? args.orderType : undefined;
+        const targetOrderType =
+          (rawOrderType as MascotOrderType | undefined) ?? effectiveOrderType;
+
+        // Guard: NEVER let Gemini hallucinate the cafe's city ("Ballabhgarh, Faridabad")
+        // as a customer deliveryAddress when the user never gave an address!
+        let safeAddress: string | undefined;
+        if (
+          targetOrderType === "DELIVERY" &&
+          typeof args.deliveryAddress === "string" &&
+          args.deliveryAddress.trim().length >= 5
+        ) {
+          const candidateAddr = args.deliveryAddress.trim();
+          const isHallucinatedCafeCity =
+            /^ballabhgarh,?\s*faridabad$/i.test(candidateAddr) &&
+            !/ballabhgarh|faridabad|बल्लभगढ़|फरीदाबाद/i.test(transcript);
+          if (!isHallucinatedCafeCity) {
+            safeAddress = candidateAddr;
+          } else {
+            validationErrors.push("HALLUCINATED_ADDRESS_STRIPPED");
+          }
+        }
+
+        // Guard: NEVER let Gemini switch orderType to DELIVERY unless user actually asked for delivery
+        let safeOrderType = rawOrderType;
+        if (
+          rawOrderType === "DELIVERY" &&
+          customerContext.orderType !== "DELIVERY" &&
+          !/(delivery|ghar|home|bhej|डिलीवरी|घर)/i.test(transcript)
+        ) {
+          safeOrderType = customerContext.orderType;
+          validationErrors.push("UNREQUESTED_DELIVERY_IGNORED");
+        }
+
         const parsed = SetCustomerInfoArgsSchema.safeParse({
           ...(typeof args.name === "string" && args.name.trim()
             ? { name: args.name.trim() }
             : {}),
           ...(normalizedPhone ? { phone: normalizedPhone } : {}),
-          ...(typeof args.deliveryAddress === "string" &&
-          args.deliveryAddress.trim().length >= 5
-            ? { deliveryAddress: args.deliveryAddress.trim() }
-            : {}),
-          ...(rawOrderType ? { orderType: rawOrderType } : {}),
+          ...(safeAddress ? { deliveryAddress: safeAddress } : {}),
+          ...(safeOrderType ? { orderType: safeOrderType } : {}),
         });
 
         if (!parsed.success) {
@@ -555,11 +608,15 @@ export function validateAndSanitizeToolCalls(params: {
 
         if (Object.keys(parsed.data).length > 0) {
           validatedCalls.push({ name: "setCustomerInfo", args: parsed.data });
-          if (normalizedPhone) {
+          // Only ask "क्या ये सही है?" when the phone is NEW or CHANGED — never loop on confirmation!
+          if (normalizedPhone && phoneIsChanged) {
             const grouped = formatPhoneForSpeech(normalizedPhone);
             replyOverrideHindi = `जी, मैंने आपका नंबर ${grouped} सेव कर लिया है। क्या ये सही है?`;
             replyOverrideDisplay = `Number saved: ${grouped}. Kya ye sahi hai?`;
-            quickChipsOverride = CONFIRM_CHIPS;
+            quickChipsOverride = [
+              { id: "chip-num-ok", label: "✅ Haan, Sahi Hai", value: "Haan, number sahi hai" },
+              { id: "chip-num-edit", label: "✏️ Number Edit Karo", value: "Number galat hai" },
+            ];
           }
         }
         break;

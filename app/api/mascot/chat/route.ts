@@ -9,7 +9,17 @@ import {
   runMascotChatTurn,
 } from "@/lib/mascot/geminiClient";
 import { getLiveMenuContext } from "@/lib/mascot/menuContext";
+import {
+  enforceConversationalRules,
+  isPaymentQuestion,
+  PAYMENT_HONESTY_REPLY,
+} from "@/lib/mascot/responseValidator";
 import { MascotChatRequestSchema } from "@/lib/mascot/schemas";
+import {
+  evaluateStateTransition,
+  getSessionMachineState,
+  setSessionMachineState,
+} from "@/lib/mascot/stateMachine";
 import { detectPromptInjection, logMascotTelemetry } from "@/lib/mascot/toolValidator";
 import type { MascotChatResponse } from "@/types/mascot";
 
@@ -134,14 +144,92 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(refusal, { status: 200 });
   }
 
-  // 5. Load live menu context (IST computed server-side) & invoke Gemini + guardrails
+  // 4c. Rule 6 — Payment Honesty short-circuit (0 LLM tokens, verbatim reply)
+  if (isPaymentQuestion(chatRequest.transcript)) {
+    const latencyMs = Date.now() - startedAt;
+    const paymentResponse: MascotChatResponse = {
+      replyTextHindi: PAYMENT_HONESTY_REPLY,
+      displayText: PAYMENT_HONESTY_REPLY,
+      mood: "speaking",
+      toolCalls: [],
+      quickChips:
+        chatRequest.cartSnapshot.length > 0
+          ? [
+              { id: "pay-confirm", label: "✅ Order Summary", value: "Order summary dikhao" },
+              { id: "pay-dinein", label: "🍽️ Dine-In", value: "Dine-In kar do" },
+              { id: "pay-pickup", label: "🥡 Self Pickup", value: "Self Pickup kar do" },
+            ]
+          : NOISY_FALLBACK_CHIPS,
+      needsConfirmation: false,
+      latencyMs,
+    };
+    return NextResponse.json(paymentResponse, {
+      status: 200,
+      headers: { "X-Mascot-Rules-Applied": "rule6_payment_honesty" },
+    });
+  }
+
+  // 5. Load live menu context + enforce server-side Conversation State Machine + Rules 1-7
   try {
     const menuContext = await getLiveMenuContext();
-    const response = await runMascotChatTurn({
-      request: chatRequest,
+    const machineRecord = getSessionMachineState(chatRequest.sessionId);
+
+    // Server state wins if an edit loop reset hasSeenSummary = false
+    const effectiveRequest = {
+      ...chatRequest,
+      customerContext: {
+        ...chatRequest.customerContext,
+        hasSeenSummary:
+          machineRecord.hasSeenSummary &&
+          chatRequest.customerContext.hasSeenSummary,
+      },
+    };
+
+    const rawResponse = await runMascotChatTurn({
+      request: effectiveRequest,
       menuContext,
     });
-    return NextResponse.json(response, { status: 200 });
+
+    const transition = evaluateStateTransition({
+      previousState: machineRecord.state,
+      previousHasSeenSummary: machineRecord.hasSeenSummary,
+      activeItemId: machineRecord.activeItemId,
+      pendingAddOnNames: machineRecord.pendingAddOnNames,
+      preferredPayment: machineRecord.preferredPayment,
+      request: effectiveRequest,
+      response: rawResponse,
+      menuContext,
+    });
+
+    const ruleResult = enforceConversationalRules({
+      request: effectiveRequest,
+      response: transition.response,
+      menuContext,
+    });
+
+    setSessionMachineState(chatRequest.sessionId, {
+      state: transition.nextState,
+      hasSeenSummary: transition.hasSeenSummary,
+      activeItemId: transition.activeItemId,
+      activeItemName: transition.activeItemName,
+      pendingAddOnNames: transition.pendingAddOnNames,
+      preferredPayment: transition.preferredPayment,
+    });
+
+    return NextResponse.json(ruleResult.response, {
+      status: 200,
+      headers: {
+        "X-Mascot-State": transition.nextState,
+        "X-Mascot-Prev-State": transition.previousState,
+        "X-Mascot-Has-Seen-Summary": String(transition.hasSeenSummary),
+        ...(transition.preferredPayment
+          ? { "X-Mascot-Payment-Method": transition.preferredPayment }
+          : {}),
+        ...(ruleResult.rulesApplied.length > 0
+          ? { "X-Mascot-Rules-Applied": ruleResult.rulesApplied.join(",") }
+          : {}),
+      },
+    });
   } catch (error) {
     if (error instanceof GeminiChatError) {
       console.error(
