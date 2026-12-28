@@ -1,6 +1,7 @@
 name: hello-pizza-mascot
 exclude:
   - work/**
+  - build/**
 logs:
   file: build/rive.log
   problems: build/problems.log

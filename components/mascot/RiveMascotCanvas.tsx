@@ -56,7 +56,7 @@ export default function RiveMascotCanvas({
     if (mood === "greeting" && waveInput) {
       waveInput.fire();
     }
-    if ((mood === "happy_cart" || mood === "order_confirmed") && celebrateInput) {
+    if (mood === "happy_cart" && celebrateInput) {
       celebrateInput.fire();
     }
   }, [mood, moodInput, waveInput, celebrateInput]);
