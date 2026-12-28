@@ -1,0 +1,6 @@
+﻿[
+  { "command": "select.all" },
+  { "command": "addon.image.removeBackground", "params": { "background": "edges", "contiguous": true, "tolerance": 8, "softness": 2 } },
+  { "command": "select.all" },
+  { "command": "imageTrace.makeAndExpand", "params": { "byColor": false, "params": { "mode": "color", "colors": 18, "paths": 55, "corners": 65, "noise": 25, "method": "overlapping", "autoGrouping": true, "ignoreBackground": true, "fills": true, "strokes": false, "gradients": false } } }
+]

@@ -1,0 +1,22 @@
+﻿[
+  { "command": "select.all" },
+  {
+    "command": "imageTrace.makeAndExpand",
+    "params": {
+      "byColor": false,
+      "params": {
+        "mode": "color",
+        "colors": 16,
+        "paths": 60,
+        "corners": 65,
+        "noise": 20,
+        "method": "overlapping",
+        "autoGrouping": true,
+        "ignoreBackground": true,
+        "fills": true,
+        "strokes": false,
+        "gradients": false
+      }
+    }
+  }
+]
