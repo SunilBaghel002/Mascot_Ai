@@ -12,6 +12,7 @@ interface RiveMascotCanvasProps {
   mood: MascotMood;
   mouthOpen: number;
   isMicActive: boolean;
+  onLoad?: () => void;
   onLoadError?: () => void;
   className?: string;
 }
@@ -21,6 +22,7 @@ export default function RiveMascotCanvas({
   mood,
   mouthOpen,
   isMicActive,
+  onLoad,
   onLoadError,
   className = "",
 }: RiveMascotCanvasProps) {
@@ -33,6 +35,9 @@ export default function RiveMascotCanvas({
       fit: Fit.Contain,
       alignment: Alignment.Center,
     }),
+    onLoad: () => {
+      onLoad?.();
+    },
     onLoadError: () => {
       onLoadError?.();
     },
