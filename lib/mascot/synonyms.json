@@ -1,0 +1,475 @@
+{
+  "items": {
+    "Margherita": [
+      "margherita",
+      "margrita",
+      "margarita",
+      "margerita",
+      "margareta",
+      "marketa",
+      "margheritta",
+      "मार्गरीटा",
+      "मार्गेरीटा",
+      "मारगरिटा"
+    ],
+    "Farmhouse": [
+      "farmhouse",
+      "farm house",
+      "farmhosue",
+      "farmhous",
+      "फार्महाउस",
+      "फार्म हाउस"
+    ],
+    "Paneer": [
+      "paneer",
+      "panner",
+      "panir",
+      "paneer wala",
+      "panner wala",
+      "पनीर",
+      "पनीर वाला"
+    ],
+    "Paneer Tikka Pizza": [
+      "paneer tikka",
+      "paneer teeka",
+      "panner tikka",
+      "panir tikka",
+      "पनीर टिक्का"
+    ],
+    "Peppy Paneer": [
+      "peppy paneer",
+      "pepy paneer",
+      "peppy panir",
+      "पेप्पी पनीर"
+    ],
+    "Crispy Aloo Tikki Burger": [
+      "aloo tikki burger",
+      "aloo tikki",
+      "tikki burger",
+      "crispy burger",
+      "aalu tikki",
+      "आलू टिक्की",
+      "आलू टिक्की बर्गर"
+    ],
+    "Coke": [
+      "coke",
+      "cocacola",
+      "coca cola",
+      "cola",
+      "कोक",
+      "कोका कोला"
+    ],
+    "Garlic Bread": [
+      "garlic bread",
+      "garlik bread",
+      "garlic bred",
+      "गार्लिक ब्रेड"
+    ],
+    "Choco Lava": [
+      "choco lava",
+      "choco lawa",
+      "lava cake",
+      "चोको लावा"
+    ]
+  },
+  "categories": {
+    "pizza": [
+      "pizza",
+      "piza",
+      "pijja",
+      "pija",
+      "pizzas",
+      "पिज़्ज़ा",
+      "पिज्जा",
+      "पिजा",
+      "cheese pizza",
+      "pie"
+    ],
+    "burgers": [
+      "burger",
+      "burgers",
+      "bargar",
+      "burgur",
+      "burgr",
+      "बर्गर",
+      "बरगर",
+      "tikki burger"
+    ],
+    "pasta": [
+      "pasta",
+      "पास्ता",
+      "macaroni",
+      "penne",
+      "white sauce",
+      "red sauce",
+      "pink sauce"
+    ],
+    "beverages": [
+      "beverage",
+      "beverages",
+      "drink",
+      "drinks",
+      "cold drink",
+      "cold drinks",
+      "coldrink",
+      "thanda",
+      "peene ka",
+      "sharbat",
+      "soda",
+      "shake",
+      "thick shake",
+      "coffee",
+      "cold coffee",
+      "mojito",
+      "mocktail",
+      "ठंडा",
+      "कोल्ड ड्रिंक",
+      "पीने का",
+      "चाय",
+      "कॉफ़ी"
+    ],
+    "sides": [
+      "sides",
+      "side",
+      "snacks",
+      "nashta",
+      "starter",
+      "fries",
+      "french fries",
+      "peri peri fries",
+      "garlic bread",
+      "momo",
+      "momos",
+      "ब्रेड",
+      "फ्राइज़",
+      "नाश्ता",
+      "मोमोज़"
+    ],
+    "desserts": [
+      "dessert",
+      "desserts",
+      "sweet",
+      "meetha",
+      "मीठा",
+      "cake",
+      "choco lava",
+      "brownie",
+      "ice cream"
+    ],
+    "combos": [
+      "combo",
+      "combos",
+      "meal",
+      "offer",
+      "कॉम्बो",
+      "डील",
+      "family pack"
+    ]
+  },
+  "dietary": {
+    "veg": [
+      "veg",
+      "vegetarian",
+      "pure veg",
+      "वेज",
+      "शाकाहारी",
+      "बिना चिकन"
+    ],
+    "nonveg": [
+      "non veg",
+      "non-veg",
+      "nonveg",
+      "chicken",
+      "नॉन वेज",
+      "चिकन"
+    ]
+  },
+  "variants": {
+    "small": [
+      "small",
+      "regular",
+      "chota",
+      "chhota",
+      "chota wala",
+      "chhota wala",
+      "single",
+      "छोटा",
+      "छोटा वाला",
+      "रेगुलर",
+      "स्मॉल",
+      "एक बंदे का"
+    ],
+    "medium": [
+      "medium",
+      "mid",
+      "normal",
+      "beech wala",
+      "बीच वाला",
+      "मीडियम",
+      "दो लोगों का"
+    ],
+    "large": [
+      "large",
+      "big",
+      "bada",
+      "bada wala",
+      "full",
+      "family",
+      "बड़ा",
+      "बड़ा वाला",
+      "लार्ज",
+      "फुल",
+      "फैमिली साइज"
+    ],
+    "double patty": [
+      "double patty",
+      "double",
+      "dabal patty",
+      "डबल पैटी",
+      "डबल",
+      "दो टिक्की"
+    ]
+  },
+  "addOns": {
+    "Extra Cheese": [
+      "extra cheese",
+      "extra cheez",
+      "zyada cheese",
+      "jyada cheese",
+      "cheese daal do",
+      "cheese dal do",
+      "ज्यादा चीज़",
+      "चीज़ डाल दो",
+      "एक्स्ट्रा चीज़"
+    ],
+    "Cheese Burst": [
+      "cheese burst",
+      "cheez burst",
+      "burst crust",
+      "चीज़ बर्स्ट"
+    ],
+    "Cheesy Dip": [
+      "cheesy dip",
+      "cheese dip",
+      "dip",
+      "mayo",
+      "डिप",
+      "चटनी",
+      "सॉस"
+    ],
+    "Jalapeno": [
+      "jalapeno",
+      "jalapenos",
+      "jalapeños",
+      "जालपिनो",
+      "हरी मिर्च"
+    ],
+    "Black Olives": [
+      "black olive",
+      "black olives",
+      "olive",
+      "olives",
+      "ऑलिव"
+    ],
+    "Add Small Fries": [
+      "fries add",
+      "saath mein fries",
+      "add fries",
+      "फ्राइज़ भी डाल दो"
+    ]
+  },
+  "addons": {
+    "extra_cheese": [
+      "extra cheese",
+      "extra cheez",
+      "zyada cheese",
+      "jyada cheese",
+      "ज्यादा चीज़",
+      "चीज़ डाल दो",
+      "cheese daal do",
+      "एक्स्ट्रा चीज़"
+    ],
+    "jalapeno": [
+      "jalapeno",
+      "jalapeños",
+      "जालपिनो",
+      "हरी मिर्च"
+    ],
+    "olives": [
+      "olive",
+      "olives",
+      "black olive",
+      "ऑलिव"
+    ],
+    "fries_addon": [
+      "fries add",
+      "saath mein fries",
+      "फ्राइज़ भी डाल दो"
+    ],
+    "dip": [
+      "dip",
+      "cheesy dip",
+      "mayo",
+      "डिप",
+      "चटनी",
+      "सॉस"
+    ]
+  },
+  "modifiers": {
+    "spicy": [
+      "tikha",
+      "teekha",
+      "spicy",
+      "mirchi",
+      "chatpata",
+      "hot",
+      "तीखा",
+      "चटपटा",
+      "स्पाइसी",
+      "मिर्च वाला"
+    ],
+    "mild": [
+      "less spicy",
+      "kam tikha",
+      "mild",
+      "कम तीखा",
+      "बच्चों के लिए"
+    ],
+    "no_onion": [
+      "no onion",
+      "bina pyaz",
+      "without onion",
+      "बिना प्याज"
+    ],
+    "jain": [
+      "jain",
+      "जैन"
+    ],
+    "veg": [
+      "veg",
+      "vegetarian",
+      "pure veg",
+      "वेज",
+      "शाकाहारी"
+    ]
+  },
+  "orderType": {
+    "DINE_IN": [
+      "dine in",
+      "dine-in",
+      "yahi khana hai",
+      "cafe mein",
+      "table pe",
+      "यहीं खाना है",
+      "डाइन इन"
+    ],
+    "PICKUP": [
+      "pickup",
+      "pick up",
+      "takeaway",
+      "take away",
+      "pack kar do",
+      "le jana hai",
+      "पैक कर दो",
+      "टेकअवे",
+      "ले जाऊंगा"
+    ],
+    "DELIVERY": [
+      "delivery",
+      "home delivery",
+      "ghar bhej do",
+      "bhej dena",
+      "डिलीवरी",
+      "घर भेज दो"
+    ]
+  },
+  "intents": {
+    "confirm": [
+      "haan",
+      "ha",
+      "hanji",
+      "yes",
+      "ok",
+      "okay",
+      "confirm",
+      "sahi hai",
+      "bhej do",
+      "done",
+      "हाँ",
+      "हांजी",
+      "सही है",
+      "कन्फ़र्म",
+      "ठीक है",
+      "ऑर्डर कर दो"
+    ],
+    "cancel": [
+      "nahi",
+      "no",
+      "cancel",
+      "rehne do",
+      "mat karo",
+      "नहीं",
+      "कैंसल",
+      "रहने दो"
+    ],
+    "checkout": [
+      "checkout",
+      "check out",
+      "bill",
+      "bas itna hi",
+      "ho gaya",
+      "order kar do",
+      "पेमेंट",
+      "बिल",
+      "बस इतना ही",
+      "चेकआउट",
+      "चेक आउट"
+    ]
+  },
+  "commonDishMishearings": {
+    "margrita": "Margherita",
+    "margarita": "Margherita",
+    "margerita": "Margherita",
+    "marketa": "Margherita",
+    "margareta": "Margherita",
+    "farm house": "Farmhouse",
+    "farmhosue": "Farmhouse",
+    "paneer teeka": "Paneer Tikka",
+    "panir": "Paneer",
+    "panner": "Paneer",
+    "choco lawa": "Choco Lava",
+    "pepy paneer": "Peppy Paneer",
+    "peppy panir": "Peppy Paneer",
+    "garlik bread": "Garlic Bread"
+  },
+  "sttHotwords": [
+    "Hello Pizza Cafe",
+    "Margherita",
+    "Farmhouse",
+    "Paneer Tikka Pizza",
+    "Peppy Paneer",
+    "Crispy Aloo Tikki Burger",
+    "Packaged Coke 250ml",
+    "Garlic Bread",
+    "Choco Lava",
+    "Extra Cheese",
+    "Cheese Burst",
+    "Cheesy Dip",
+    "Double Patty",
+    "Regular",
+    "Small",
+    "Medium",
+    "Large",
+    "Dine In",
+    "Self Pickup",
+    "Delivery",
+    "Cash",
+    "UPI",
+    "Tikha",
+    "Veg",
+    "Non Veg",
+    "Cold Drink",
+    "Bada Wala",
+    "Chota Wala"
+  ]
+}
