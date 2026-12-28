@@ -31,6 +31,17 @@ export const MascotMoodSchema = z.enum([
 
 export const MascotOrderTypeSchema = z.enum(["DINE_IN", "PICKUP", "DELIVERY"]);
 
+export const ConversationStateSchema = z.enum([
+  "GREETING",
+  "BROWSING",
+  "ITEM_CUSTOMIZATION",
+  "CART_UPDATED",
+  "CHECKOUT_TYPE",
+  "COLLECT_CUSTOMER_INFO",
+  "FINAL_SUMMARY",
+  "ORDER_SUBMITTED",
+]);
+
 export const MascotErrorCodeSchema = z.enum([
   "MIC_PERMISSION_DENIED",
   "EMPTY_AUDIO",
@@ -188,6 +199,7 @@ export const MascotSttResponseSchema = z.object({
 
 export type MascotMoodValue = z.infer<typeof MascotMoodSchema>;
 export type MascotOrderTypeValue = z.infer<typeof MascotOrderTypeSchema>;
+export type ConversationState = z.infer<typeof ConversationStateSchema>;
 export type MascotErrorCodeValue = z.infer<typeof MascotErrorCodeSchema>;
 export type MascotCartItemSnapshotValue = z.infer<typeof MascotCartItemSnapshotSchema>;
 export type MascotHistoryTurnValue = z.infer<typeof MascotHistoryTurnSchema>;
