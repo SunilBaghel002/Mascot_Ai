@@ -1,4 +1,8 @@
-import { normalizeVariantToken, type LiveMenuContext } from "./menuContext";
+import {
+  normalizeVariantToken,
+  type LiveMenuContext,
+  type MenuContextItem,
+} from "./menuContext";
 import synonymsData from "./synonyms.json";
 
 export interface SynonymMatchResult {
@@ -339,6 +343,111 @@ export function resolveSynonymsToLiveMenu(
     modifierTags: Array.from(modifierTags),
     ambiguous: menuItemIds.size > 1,
     matchedTerms: Array.from(matchedTerms),
+  };
+}
+
+/**
+ * Computes an item's lowest currently available price (already includes active IST CloudDiscountRule).
+ */
+export function getItemStartingPrice(item: MenuContextItem): number {
+  if (item.variants.length > 0) {
+    return Math.min(...item.variants.map((v) => v.price));
+  }
+  return item.displayPrice;
+}
+
+export interface AmbiguousItemResult {
+  ambiguous: boolean;
+  matches: MenuContextItem[];
+  searchQuery?: string;
+  categorySlug?: string;
+}
+
+/**
+ * Detects when an utterance matches multiple live menu items (e.g., "ek paneer pizza de do"
+ * when 4 paneer pizzas exist) without naming any single exact item.
+ */
+export function detectAmbiguousItemRequest(
+  utterance: string,
+  liveMenu: LiveMenuContext
+): AmbiguousItemResult {
+  const normalized = normalizeUtteranceText(utterance);
+  if (!normalized) return { ambiguous: false, matches: [] };
+
+  // 1. If the user named one exact full live item name (longest match wins), it is NOT ambiguous
+  const exactItems = liveMenu.items
+    .filter((item) => containsWholePhrase(normalized, item.name))
+    .sort((a, b) => b.name.length - a.name.length);
+  if (exactItems.length === 1) {
+    return {
+      ambiguous: false,
+      matches: exactItems,
+      categorySlug: exactItems[0]!.categorySlug,
+    };
+  }
+  // Multiple distinct exact names (e.g. "Margherita aur Farmhouse") -> explicit multi-item, not ambiguous
+  if (exactItems.length > 1) {
+    return { ambiguous: false, matches: exactItems };
+  }
+
+  // 2. Use synonym resolver + category scoping
+  const resolved = resolveSynonymsToLiveMenu(utterance, liveMenu);
+  const categorySlug =
+    resolved.categorySlugs.length === 1 ? resolved.categorySlugs[0] : undefined;
+
+  const candidatePool = categorySlug
+    ? liveMenu.items.filter((i) => i.categorySlug === categorySlug)
+    : liveMenu.items;
+
+  let matches = candidatePool.filter((i) => resolved.menuItemIds.includes(i.id));
+
+  // Fallback: check meaningful non-category tokens (e.g., "chicken", "paneer", "coffee")
+  const tokens = normalized
+    .split(" ")
+    .filter((t) => t.length >= 4 && !STOPWORDS.has(t));
+  let searchQuery: string | undefined;
+
+  for (const tok of tokens) {
+    if (
+      categorySlug &&
+      (categorySlug.toLowerCase().includes(tok) || tok.includes(categorySlug.toLowerCase().replace(/s$/, "")))
+    ) {
+      continue;
+    }
+    const tokenHits = candidatePool.filter((item) =>
+      item.name.toLowerCase().includes(tok)
+    );
+    if (tokenHits.length > 1) {
+      matches = tokenHits;
+      searchQuery = tok;
+      break;
+    }
+  }
+
+  // Pick a clean searchQuery from matched item canonical terms when synonym matched (e.g. "panner" -> "paneer")
+  if (!searchQuery && matches.length > 1) {
+    const commonWord = matches[0]!.name
+      .toLowerCase()
+      .split(/\s+/)
+      .find(
+        (w) =>
+          w.length >= 4 &&
+          w !== categorySlug?.toLowerCase().replace(/s$/, "") &&
+          matches.every((m) => m.name.toLowerCase().includes(w))
+      );
+    searchQuery = commonWord ?? resolved.matchedTerms.find((t) => t !== categorySlug);
+  }
+
+  // Sort deterministically by starting price ascending
+  matches = [...matches].sort(
+    (a, b) => getItemStartingPrice(a) - getItemStartingPrice(b)
+  );
+
+  return {
+    ambiguous: matches.length > 1,
+    matches,
+    ...(searchQuery ? { searchQuery } : {}),
+    ...(categorySlug ? { categorySlug } : {}),
   };
 }
 

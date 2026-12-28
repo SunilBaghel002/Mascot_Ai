@@ -1,10 +1,42 @@
 import { INDIAN_MOBILE_REGEX } from "./schemas";
 
+export type PhoneFailureReason =
+  | "TOO_SHORT"
+  | "TOO_LONG"
+  | "INVALID_START_DIGIT"
+  | "NON_NUMERIC";
+
 export interface NormalizedPhoneResult {
   normalized: string | null;
   isValid: boolean;
-  reason?: string;
+  reason?: PhoneFailureReason;
+  digitCount?: number;
   groupedForSpeech: string | null;
+}
+
+/**
+ * Builds a polite 1-2 sentence Devanagari Hindi re-prompt tailored to the exact phone error.
+ */
+export function buildInvalidPhoneReplyHindi(
+  result: Pick<NormalizedPhoneResult, "reason" | "digitCount">,
+  orderType?: "DINE_IN" | "PICKUP" | "DELIVERY"
+): string {
+  const dineInSuffix =
+    orderType === "DINE_IN" ? " (Dine-In के लिए फ़ोन नंबर optional है।)" : "";
+
+  if (result.reason === "TOO_SHORT" || result.reason === "TOO_LONG") {
+    const countPart =
+      typeof result.digitCount === "number"
+        ? `हमें ${result.digitCount} अंकों का नंबर मिला जी।`
+        : "यह नंबर सही लंबाई का नहीं है जी।";
+    return `${countPart} कृपया 6 से 9 से शुरू होने वाला सही 10 अंकों का मोबाइल नंबर बताइए।${dineInSuffix}`;
+  }
+
+  if (result.reason === "INVALID_START_DIGIT") {
+    return `सही भारतीय मोबाइल नंबर 6, 7, 8 या 9 से शुरू होता है जी। कृपया दोबारा सही 10 अंकों का नंबर बताइए।${dineInSuffix}`;
+  }
+
+  return `माफ़ कीजिए, मोबाइल नंबर समझ नहीं आया जी। कृपया 6 से 9 से शुरू होने वाला 10 अंकों का सही नंबर दोबारा बोलिए।${dineInSuffix}`;
 }
 
 const DEVANAGARI_DIGITS: Record<string, string> = {
@@ -108,6 +140,20 @@ const EMOJI_REGEX =
 const CURRENCY_REGEX = /(?:₹|Rs\.?|INR)\s*(\d[\d,]*(?:\.\d{1,2})?)/gi;
 const STANDALONE_PHONE_REGEX = /(?<!\d)([6-9]\d{9})(?!\d)/g;
 
+const VARIANT_KEY_ALIASES: Record<string, string> = {
+  regular: "small",
+};
+
+/**
+ * Shared variant key normalizer matching ItemCustomizationModal.tsx verbatim:
+ * lowercases, trims, takes first word token before space or "(", and maps "regular" -> "small".
+ */
+export function normalizeVariantKey(name: string | null | undefined): string {
+  if (!name) return "";
+  const raw = name.trim().split(/[\s(]/)[0]?.toLowerCase() ?? "";
+  return VARIANT_KEY_ALIASES[raw] ?? raw;
+}
+
 /**
  * Formats a validated 10-digit Indian mobile number into natural Hindi speech chunks.
  * Example: "9876543210" -> "98, 765, 432, 10"
@@ -131,24 +177,50 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
     return {
       normalized: null,
       isValid: false,
-      reason: "EMPTY_INPUT",
+      reason: "NON_NUMERIC",
+      digitCount: 0,
       groupedForSpeech: null,
     };
   }
 
   let cleaned = convertDevanagariNumerals(input.toLowerCase());
-  // Handle +91 prefix separated or attached to digits
-  cleaned = cleaned.replace(/\+\s*91\b/g, " ");
+  // Handle +91 prefix whether separated ("+91 98765...") or attached ("+9198765...")
+  cleaned = cleaned.replace(/\+\s*91(?=\s|\d|$)/g, " ");
   // Split punctuation into spaces while preserving letter/Devanagari/digit tokens
   cleaned = cleaned.replace(/[,.;:()\-_/\\|]+/g, " ");
 
   const rawTokens = cleaned.split(/\s+/).filter(Boolean);
+  const isDigitLikeToken = (tok: string | undefined): boolean =>
+    Boolean(
+      tok &&
+        ((tok in DIGIT_WORDS && tok !== "oh") ||
+          tok in MULTIPLIER_WORDS ||
+          /^\d+$/.test(tok))
+    );
+
   let digits = "";
   let pendingMultiplier = 1;
 
-  for (const token of rawTokens) {
+  for (let i = 0; i < rawTokens.length; i++) {
+    const token = rawTokens[i]!;
     if (token in MULTIPLIER_WORDS) {
       pendingMultiplier = MULTIPLIER_WORDS[token];
+      continue;
+    }
+
+    // Only treat "oh" as 0 when surrounded by/adjacent to digits (never filler "oh mera number")
+    if (token === "oh") {
+      const prev = rawTokens[i - 1];
+      const next = rawTokens[i + 1];
+      if (isDigitLikeToken(prev) && isDigitLikeToken(next)) {
+        digits += "0".repeat(pendingMultiplier);
+      } else if (pendingMultiplier > 1) {
+        // e.g. "double oh" adjacent to digits
+        if (isDigitLikeToken(prev) || isDigitLikeToken(next)) {
+          digits += "0".repeat(pendingMultiplier);
+        }
+      }
+      pendingMultiplier = 1;
       continue;
     }
 
@@ -170,7 +242,7 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
       continue;
     }
 
-    // Unknown filler word (e.g., "mera", "number", "hai") — reset dangling multiplier
+    // Unknown filler word (e.g., "mera", "number", "hai", "dash", "ji") — reset dangling multiplier
     pendingMultiplier = 1;
   }
 
@@ -185,16 +257,28 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
     return {
       normalized: null,
       isValid: false,
-      reason: "NO_DIGITS",
+      reason: "NON_NUMERIC",
+      digitCount: 0,
       groupedForSpeech: null,
     };
   }
 
-  if (digits.length !== 10) {
+  if (digits.length < 10) {
     return {
       normalized: null,
       isValid: false,
-      reason: `INVALID_LENGTH_${digits.length}`,
+      reason: "TOO_SHORT",
+      digitCount: digits.length,
+      groupedForSpeech: null,
+    };
+  }
+
+  if (digits.length > 10) {
+    return {
+      normalized: null,
+      isValid: false,
+      reason: "TOO_LONG",
+      digitCount: digits.length,
       groupedForSpeech: null,
     };
   }
@@ -203,7 +287,8 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
     return {
       normalized: null,
       isValid: false,
-      reason: "INVALID_PREFIX",
+      reason: "INVALID_START_DIGIT",
+      digitCount: 10,
       groupedForSpeech: null,
     };
   }
@@ -211,6 +296,7 @@ export function normalizeHindiPhoneNumber(input: string): NormalizedPhoneResult 
   return {
     normalized: digits,
     isValid: true,
+    digitCount: 10,
     groupedForSpeech: formatPhoneForSpeech(digits),
   };
 }

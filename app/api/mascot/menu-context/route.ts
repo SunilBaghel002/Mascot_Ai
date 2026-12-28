@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/mascot/guards";
+import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import { getLiveMenuContext } from "@/lib/mascot/menuContext";
 
 export const dynamic = "force-dynamic";
@@ -9,7 +9,7 @@ export async function GET(request: NextRequest) {
   const rateLimit = checkRateLimit(ip, {
     bucket: "mascot-menu-context",
     windowMs: 60_000,
-    maxRequests: 60,
+    maxRequests: resolveRouteRateLimit("mascot-menu-context", 60),
   });
 
   if (!rateLimit.allowed) {

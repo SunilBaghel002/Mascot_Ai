@@ -115,6 +115,8 @@ export type MenuContextCategory = {
   id: string;
   name: string;
   slug: string;
+  startTime?: string | null;
+  endTime?: string | null;
 };
 
 export type MenuContextVariant = {
@@ -150,6 +152,8 @@ export type MenuContextItem = {
   basePrice: number;
   displayPrice: number;
   originalDisplayPrice: number;
+  hasVariants?: boolean;
+  hasAddOns?: boolean;
   hasCustomization: boolean;
   requiresCustomization: boolean;
   optionsSource: "db" | "fallback" | "none";
@@ -159,9 +163,19 @@ export type MenuContextItem = {
 };
 
 export type UnavailableItemMeta = {
+  id?: string;
   name: string;
   categorySlug: string;
   reason: "unavailable" | "off_schedule";
+  startTime?: string | null;
+  endTime?: string | null;
+};
+
+export type UnavailableVariantMeta = {
+  menuItemId: string;
+  itemName: string;
+  variantId: string;
+  variantName: string;
 };
 
 export type LiveMenuContext = {
@@ -169,6 +183,7 @@ export type LiveMenuContext = {
   offScheduleCategories: MenuContextCategory[];
   items: MenuContextItem[];
   unavailableItems: UnavailableItemMeta[];
+  unavailableVariants?: UnavailableVariantMeta[];
   synonyms: typeof synonyms;
   istTimestamp: {
     dateStr: string;
@@ -206,29 +221,83 @@ interface CacheState {
 let cacheState: CacheState | null = null;
 let inFlightPromise: Promise<LiveMenuContext> | null = null;
 
+import { normalizeVariantKey } from "./normalizer";
+
+export { normalizeVariantKey };
+
 /**
  * Normalizes a variant name token identically to ItemCustomizationModal.tsx:
  * lowercase, trim, take first word token before space or "(", and apply "regular" -> "small".
  */
 export function normalizeVariantToken(name: string | null | undefined): string {
-  if (!name) return "";
-  const raw = name.trim().split(/[\s(]/)[0]?.toLowerCase() ?? "";
-  return VARIANT_ALIASES[raw] ?? raw;
+  return normalizeVariantKey(name);
+}
+
+/**
+ * Resolves the exact authoritative add-on entry & price for a given item + selected variant.
+ * Precedence (matching ItemCustomizationModal.tsx verbatim):
+ * 1) Variant-specific MenuItemAddOn matching normalizeVariantKey(selectedVariantName)
+ * 2) Generic MenuItemAddOn (variantName == null || "")
+ * Uses strict nullish coalescing (`priceOverride ?? addOn.price`) so priceOverride === 0 returns 0.
+ */
+export function resolveAddOnPriceForVariant(
+  item: Pick<MenuContextItem, "addOns">,
+  selectedVariantName: string | null | undefined,
+  addOnId: string
+): MenuContextAddOn | null {
+  const selectedKey = normalizeVariantKey(selectedVariantName);
+  const candidates = item.addOns.filter((a) => a.id === addOnId);
+  if (candidates.length === 0) return null;
+
+  // 1) Variant-specific match first
+  if (selectedKey) {
+    const specific = candidates.find(
+      (a) =>
+        a.variantName !== null &&
+        a.variantName !== "" &&
+        normalizeVariantKey(a.variantName) === selectedKey
+    );
+    if (specific) return specific;
+  }
+
+  // 2) Fallback to generic (variantName == null || "")
+  const generic = candidates.find(
+    (a) => a.variantName === null || a.variantName === ""
+  );
+  return generic ?? null;
+}
+
+/**
+ * Helper computing effective add-on price strictly via nullish coalescing (`??`)
+ * so `priceOverride === 0` yields `0` instead of falling back to `basePrice`.
+ */
+export function computeEffectiveAddOnPrice(
+  priceOverride: number | null | undefined,
+  baseAddOnPrice: number
+): number {
+  const resolved = priceOverride ?? baseAddOnPrice;
+  return Number.isFinite(Number(resolved)) ? Number(resolved) : 0;
 }
 
 /**
  * Filters an item's add-ons to those valid for the selected variant name.
- * Matches global add-ons (variantName === null) plus normalized token matches.
+ * Gives variant-specific rows strict precedence over generic rows when the same add-on ID exists twice.
  */
 export function getAddOnsForVariant(
   item: Pick<MenuContextItem, "addOns">,
   selectedVariantName?: string | null
 ): MenuContextAddOn[] {
-  const selectedToken = normalizeVariantToken(selectedVariantName);
-  return item.addOns.filter((addon) => {
-    if (!addon.variantName) return true;
-    return selectedToken === normalizeVariantToken(addon.variantName);
-  });
+  const seenIds = new Set<string>();
+  const resolved: MenuContextAddOn[] = [];
+  for (const addon of item.addOns) {
+    if (seenIds.has(addon.id)) continue;
+    const picked = resolveAddOnPriceForVariant(item, selectedVariantName, addon.id);
+    if (picked) {
+      seenIds.add(addon.id);
+      resolved.push(picked);
+    }
+  }
+  return resolved;
 }
 
 function getISTGreeting(hour: number): "Good Morning" | "Good Afternoon" | "Good Evening" {
@@ -348,7 +417,6 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
           },
         },
         variants: {
-          where: { isAvailable: true },
           orderBy: { displayOrder: "asc" },
           select: {
             id: true,
@@ -356,6 +424,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
             variantGroup: true,
             priceModifier: true,
             isDefault: true,
+            isAvailable: true,
           },
         },
         addOns: {
@@ -385,6 +454,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
         ],
       },
       select: {
+        id: true,
         name: true,
         basePrice: true,
         category: { select: { slug: true } },
@@ -411,12 +481,20 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
   // 1. Split active categories into on-schedule vs off-schedule (IST)
   const activeCategories: MenuContextCategory[] = [];
   const offScheduleCategories: MenuContextCategory[] = [];
+  const offScheduleById = new Map<string, MenuContextCategory>();
   for (const c of categories) {
-    const entry: MenuContextCategory = { id: c.id, name: c.name, slug: c.slug };
+    const entry: MenuContextCategory = {
+      id: c.id,
+      name: c.name,
+      slug: c.slug,
+      ...(c.startTime ? { startTime: c.startTime } : {}),
+      ...(c.endTime ? { endTime: c.endTime } : {}),
+    };
     if (isScheduleActive(c.applicableDays, c.timeSlots, c.startTime, c.endTime)) {
       activeCategories.push(entry);
     } else {
       offScheduleCategories.push(entry);
+      offScheduleById.set(c.id, entry);
     }
   }
 
@@ -425,10 +503,12 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
   const unavailableItems: UnavailableItemMeta[] = rawUnavailableItems
     .filter((i) => !isDummyPickupItem(i.name, Number(i.basePrice)))
     .map((i) => ({
+      id: i.id,
       name: i.name,
       categorySlug: i.category.slug,
       reason: "unavailable" as const,
     }));
+  const unavailableVariants: UnavailableVariantMeta[] = [];
 
   // 2. Transform items, exclude dummy "pickup" items and track off-schedule items
   const transformedItems: MenuContextItem[] = [];
@@ -438,10 +518,14 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
 
     if (!activeCategoryIds.has(item.categoryId)) {
       if (offScheduleCategoryIds.has(item.categoryId)) {
+        const catMeta = offScheduleById.get(item.categoryId);
         unavailableItems.push({
+          id: item.id,
           name: item.name,
           categorySlug: item.category.slug,
           reason: "off_schedule",
+          ...(catMeta?.startTime ? { startTime: catMeta.startTime } : {}),
+          ...(catMeta?.endTime ? { endTime: catMeta.endTime } : {}),
         });
       }
       continue;
@@ -459,18 +543,29 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
         }
       : undefined;
 
+    // Split variants into available vs unavailable (zero extra DB query).
     // Treat ItemVariant.priceModifier as the FULL variant price (never a delta).
-    const dbVariants: MenuContextVariant[] = item.variants.map((v) => {
+    const dbVariants: MenuContextVariant[] = [];
+    for (const v of item.variants) {
+      if (!v.isAvailable) {
+        unavailableVariants.push({
+          menuItemId: item.id,
+          itemName: item.name,
+          variantId: v.id,
+          variantName: v.name,
+        });
+        continue;
+      }
       const originalPrice = Number(v.priceModifier);
-      return {
+      dbVariants.push({
         id: v.id,
         name: v.name,
         variantGroup: v.variantGroup,
         originalPrice,
         price: applyDiscount(originalPrice, discountRule),
         isDefault: v.isDefault,
-      };
-    });
+      });
+    }
 
     const dbAddOns: MenuContextAddOn[] = item.addOns
       .filter((a) => a.addOn && a.addOn.isAvailable)
@@ -479,7 +574,12 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
         name: a.addOn.name,
         addonGroup: a.addonGroup || "Extras",
         variantName: a.variantName ?? null,
-        price: Number(a.priceOverride ?? a.addOn.price) || 0,
+        price: computeEffectiveAddOnPrice(
+          a.priceOverride !== null && a.priceOverride !== undefined
+            ? Number(a.priceOverride)
+            : null,
+          Number(a.addOn.price)
+        ),
       }));
 
     let variants: MenuContextVariant[];
@@ -540,6 +640,8 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       basePrice: basePriceNum,
       displayPrice,
       originalDisplayPrice,
+      hasVariants: variants.length > 0,
+      hasAddOns: addOns.length > 0,
       hasCustomization: variants.length > 0 || addOns.length > 0,
       requiresCustomization,
       optionsSource,
@@ -569,6 +671,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
     offScheduleCategories,
     items: finalItems,
     unavailableItems,
+    unavailableVariants,
     synonyms,
     istTimestamp: {
       dateStr: ist.dateStr,
@@ -597,6 +700,48 @@ export function lookupMenuItem(
   menuItemId: string
 ): MenuContextItem | undefined {
   return ctx.items.find((item) => item.id === menuItemId);
+}
+
+/**
+ * Finds up to `count` strictly available, on-schedule similar menu items.
+ * Prefers same-category & keyword-matching items first, then falls back to popular active items.
+ */
+export function findSimilarAvailableItems(
+  target: string | { name: string; categorySlug?: string },
+  ctx: LiveMenuContext,
+  count = 2
+): MenuContextItem[] {
+  const targetName = typeof target === "string" ? target : target.name;
+  const targetCat = typeof target === "string" ? undefined : target.categorySlug?.toLowerCase();
+  const activeCatSlugs = new Set(ctx.categories.map((c) => c.slug.toLowerCase()));
+  const unavailNames = new Set(ctx.unavailableItems.map((u) => u.name.toLowerCase()));
+
+  const keywords = targetName
+    .toLowerCase()
+    .split(/[^a-z0-9\u0900-\u097F]+/u)
+    .filter((t) => t.length >= 3);
+
+  const eligible = ctx.items.filter(
+    (item) =>
+      activeCatSlugs.has(item.categorySlug.toLowerCase()) &&
+      !unavailNames.has(item.name.toLowerCase()) &&
+      item.name.toLowerCase() !== targetName.toLowerCase()
+  );
+
+  const scored = eligible.map((item) => {
+    let score = 0;
+    const lowerName = item.name.toLowerCase();
+    if (targetCat && item.categorySlug.toLowerCase() === targetCat) score += 10;
+    for (const kw of keywords) {
+      if (lowerName.includes(kw)) score += 6;
+      if (item.categorySlug.toLowerCase().includes(kw)) score += 4;
+    }
+    if (item.isBestSeller) score += 2;
+    return { item, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.item.displayPrice - b.item.displayPrice);
+  return scored.slice(0, count).map((s) => s.item);
 }
 
 /**

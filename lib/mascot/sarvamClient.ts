@@ -5,7 +5,78 @@ import {
   type SarvamAI,
 } from "sarvamai";
 import { getLiveMenuContext } from "./menuContext";
-import type { MascotErrorCode } from "@/types/mascot";
+import type { MascotErrorCode, MascotQuickChip } from "@/types/mascot";
+
+export const OFFLINE_FALLBACK_CHIPS: MascotQuickChip[] = [
+  { id: "fb-menu", label: "Menu Dekhein", value: "Menu dikhao" },
+  { id: "fb-cart", label: "Cart / Checkout", value: "Order summary dikhao" },
+  { id: "fb-retry", label: "Dobara Try Karein", value: "Dobara try karo" },
+];
+
+export interface OfflineFallbackPayload {
+  errorCode: MascotErrorCode;
+  message: string;
+  retryable: boolean;
+  mood: "error_offline";
+  displayText: string;
+  quickChips: MascotQuickChip[];
+  latencyMs: number;
+}
+
+/**
+ * Builds a contract-aligned graceful offline fallback payload so customers
+ * can always continue ordering manually via touch buttons on API failures.
+ */
+export function buildOfflineFallbackPayload(
+  errorCode: MascotErrorCode,
+  latencyMs: number,
+  message: string
+): OfflineFallbackPayload {
+  const retryable =
+    errorCode !== "SARVAM_QUOTA_EXCEEDED" &&
+    errorCode !== "VALIDATION_FAILED" &&
+    errorCode !== "MIC_PERMISSION_DENIED" &&
+    errorCode !== "SESSION_LIMIT_REACHED";
+
+  const displayText =
+    errorCode === "SARVAM_QUOTA_EXCEEDED"
+      ? "माफ़ कीजिए, अभी वॉइस सेवा अस्थायी रूप से उपलब्ध नहीं है — कृपया नीचे बटन दबाकर आसानी से ऑर्डर करें!"
+      : "माफ़ कीजिए, नेटवर्क या वॉइस सेवा में थोड़ी दिक्कत है — आप नीचे बटन से ऑर्डर जारी रख सकते हैं।";
+
+  return {
+    errorCode,
+    message,
+    retryable,
+    mood: "error_offline",
+    displayText,
+    quickChips: OFFLINE_FALLBACK_CHIPS,
+    latencyMs,
+  };
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (error instanceof SarvamAIError) {
+    if (error.statusCode === 502 || error.statusCode === 503 || error.statusCode === 500) {
+      return true;
+    }
+    if (error.statusCode === undefined) {
+      return true;
+    }
+    return false;
+  }
+  if (error instanceof Error && /fetch failed|econnreset|enotfound|etimedout|network/i.test(error.message)) {
+    return true;
+  }
+  // Sarvam SDK wraps non-HTTP fetch errors as plain { reason: "unknown", errorMessage: ... } objects
+  if (error && typeof error === "object" && "reason" in error && (error as { reason?: string }).reason === "unknown") {
+    return true;
+  }
+  return false;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 export const MAX_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MIN_AUDIO_DURATION_MS = 300; // 0.3s
@@ -113,9 +184,46 @@ export interface TranscribeAudioInput {
   apiKey?: string;
 }
 
+export const DEFAULT_MIN_STT_CONFIDENCE = 0.35;
+const NOISE_FILLER_REGEX = /^(?:uh+|um+|er+|ah+|hmm+|m+h*m+|ha+h+)$/i;
+
+export function resolveMinSttConfidence(): number {
+  const raw = process.env.MASCOT_MIN_STT_CONFIDENCE?.trim();
+  if (!raw) return DEFAULT_MIN_STT_CONFIDENCE;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_MIN_STT_CONFIDENCE;
+  return Math.max(0, Math.min(1, parsed));
+}
+
+/**
+ * Returns true when an STT transcript is empty, punctuation/symbol-only,
+ * a lone stray non-digit character, or pure cafe-noise filler ("uh", "umm").
+ * Preserves short valid digits (e.g. "1", "2") and words like "जी", "ok", "no".
+ */
+export function isNoisyOrEmptyTranscript(raw: string): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return true;
+
+  const meaningful = trimmed.replace(/[\s\p{P}\p{S}]+/gu, "");
+  if (!meaningful) return true;
+
+  // Single non-digit character (e.g., stray "a" / "अ" from grinder/pop noise)
+  if (meaningful.length === 1 && !/[\d०-९]/.test(meaningful)) {
+    return true;
+  }
+
+  // Pure filler vocalizations
+  if (NOISE_FILLER_REGEX.test(meaningful)) {
+    return true;
+  }
+
+  return false;
+}
+
 export interface TranscribeAudioResult {
   transcript: string;
   empty?: boolean;
+  lowConfidence?: boolean;
   languageCode: string;
   confidence?: number;
   latencyMs: number;
@@ -306,22 +414,57 @@ export async function transcribeAudio(
   };
 
   try {
-    const response = await client.speechToText.transcribe(requestPayload, {
-      abortSignal: controller.signal,
-      timeoutInSeconds: Math.ceil(timeoutMs / 1000),
-      maxRetries: 0,
-    });
+    let response: Awaited<ReturnType<typeof client.speechToText.transcribe>>;
+    try {
+      response = await client.speechToText.transcribe(requestPayload, {
+        abortSignal: controller.signal,
+        timeoutInSeconds: Math.ceil(timeoutMs / 1000),
+        maxRetries: 0,
+      });
+    } catch (firstErr) {
+      // Allow at most 1 quick retry ONLY for transient 5xx/network hiccups (NEVER 402/429/timeout)
+      if (!controller.signal.aborted && !isAbortOrTimeoutError(firstErr) && isTransientNetworkError(firstErr)) {
+        await sleepMs(200);
+        response = await client.speechToText.transcribe(requestPayload, {
+          abortSignal: controller.signal,
+          timeoutInSeconds: Math.ceil(timeoutMs / 1000),
+          maxRetries: 0,
+        });
+      } else {
+        throw firstErr;
+      }
+    }
 
     const latencyMs = Date.now() - startedAt;
     const transcript = (response.transcript ?? "").trim();
     const detectedLanguage = response.language_code ?? languageCode;
-    const meaningfulText = transcript.replace(/[\s\p{P}]+/gu, "");
+    const rawResponseRecord = response as unknown as Record<string, unknown>;
+    const confidence =
+      typeof response.language_probability === "number"
+        ? response.language_probability
+        : typeof rawResponseRecord.confidence === "number"
+          ? rawResponseRecord.confidence
+          : undefined;
+    const minConfidence = resolveMinSttConfidence();
 
-    if (!meaningfulText) {
+    if (isNoisyOrEmptyTranscript(transcript)) {
       return {
         transcript: "",
         empty: true,
         languageCode: detectedLanguage,
+        ...(confidence !== undefined ? { confidence } : {}),
+        latencyMs,
+        modelUsed: model,
+      };
+    }
+
+    if (confidence !== undefined && confidence < minConfidence) {
+      return {
+        transcript: "",
+        empty: true,
+        lowConfidence: true,
+        languageCode: detectedLanguage,
+        confidence,
         latencyMs,
         modelUsed: model,
       };
@@ -330,9 +473,7 @@ export async function transcribeAudio(
     return {
       transcript,
       languageCode: detectedLanguage,
-      ...(typeof response.language_probability === "number"
-        ? { confidence: response.language_probability }
-        : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
       latencyMs,
       modelUsed: model,
     };
@@ -442,22 +583,31 @@ export async function synthesizeSpeech(
   }, timeoutMs);
 
   try {
-    const response = await client.textToSpeech.convert(
-      {
-        text: input.text,
-        language_code: "hi-IN",
-        model,
-        speaker: speaker as SarvamAI.TextToSpeechSpeaker,
-        pace,
-        speech_sample_rate: 22050,
-        output_audio_codec: codec,
-      },
-      {
-        abortSignal: controller.signal,
-        timeoutInSeconds: Math.ceil(timeoutMs / 1000),
-        maxRetries: 0,
+    const ttsReq = {
+      text: input.text,
+      language_code: "hi-IN" as const,
+      model,
+      speaker: speaker as SarvamAI.TextToSpeechSpeaker,
+      pace,
+      speech_sample_rate: 22050 as const,
+      output_audio_codec: codec,
+    };
+    const ttsOpts = {
+      abortSignal: controller.signal,
+      timeoutInSeconds: Math.ceil(timeoutMs / 1000),
+      maxRetries: 0,
+    };
+    let response: Awaited<ReturnType<typeof client.textToSpeech.convert>>;
+    try {
+      response = await client.textToSpeech.convert(ttsReq, ttsOpts);
+    } catch (firstErr) {
+      if (!controller.signal.aborted && !isAbortOrTimeoutError(firstErr) && isTransientNetworkError(firstErr)) {
+        await sleepMs(200);
+        response = await client.textToSpeech.convert(ttsReq, ttsOpts);
+      } else {
+        throw firstErr;
       }
-    );
+    }
 
     const base64Audio = response.audios?.[0];
     if (!base64Audio) {

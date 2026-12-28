@@ -372,11 +372,31 @@ export async function runMascotChatTurn(params: {
   let llmResult: LlmTurnResult;
   try {
     const invoke = params.generateFn ?? callGeminiFlash;
-    llmResult = await invoke({
-      systemInstruction,
-      contents,
-      signal: controller.signal,
-    });
+    try {
+      llmResult = await invoke({
+        systemInstruction,
+        contents,
+        signal: controller.signal,
+      });
+    } catch (firstErr) {
+      const mapped = mapGeminiError(firstErr, timedOut || controller.signal.aborted);
+      // Allow at most 1 quick retry ONLY for transient 502/503/network drops (NEVER 429 or timeout)
+      const canRetry =
+        !timedOut &&
+        !controller.signal.aborted &&
+        mapped.errorCode === "NETWORK_ERROR" &&
+        mapped.httpStatus === 502;
+      if (canRetry) {
+        await new Promise((r) => setTimeout(r, 200));
+        llmResult = await invoke({
+          systemInstruction,
+          contents,
+          signal: controller.signal,
+        });
+      } else {
+        throw firstErr;
+      }
+    }
   } catch (error) {
     throw mapGeminiError(error, timedOut || controller.signal.aborted);
   } finally {

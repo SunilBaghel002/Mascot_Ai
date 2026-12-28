@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/mascot/guards";
+import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import {
   buildCafeSttKeyterms,
+  buildOfflineFallbackPayload,
   MAX_AUDIO_BYTES,
   MAX_AUDIO_DURATION_MS,
   MIN_AUDIO_DURATION_MS,
@@ -26,7 +27,7 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkRateLimit(ip, {
     bucket: "mascot-stt",
     windowMs: 60_000,
-    maxRequests: 30,
+    maxRequests: resolveRouteRateLimit("mascot-stt", 30),
   });
 
   if (!rateLimit.allowed) {
@@ -160,10 +161,16 @@ export async function POST(request: NextRequest) {
         {
           transcript: "",
           empty: true,
+          ...(result.lowConfidence ? { lowConfidence: true } : {}),
           languageCode: result.languageCode || "hi-IN",
           latencyMs: result.latencyMs,
         },
-        { status: 200 }
+        {
+          status: 200,
+          headers: result.lowConfidence
+            ? { "X-Mascot-Low-Confidence": "true" }
+            : undefined,
+        }
       );
     }
 
@@ -196,11 +203,7 @@ export async function POST(request: NextRequest) {
         `[Mascot STT] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
       return NextResponse.json(
-        {
-          errorCode: error.errorCode,
-          message: error.message,
-          latencyMs,
-        },
+        buildOfflineFallbackPayload(error.errorCode, latencyMs, error.message),
         { status: error.httpStatus }
       );
     }
@@ -216,11 +219,11 @@ export async function POST(request: NextRequest) {
       error instanceof Error ? error.message : "Unknown error"
     );
     return NextResponse.json(
-      {
-        errorCode: "NETWORK_ERROR",
-        message: "Failed to transcribe audio.",
+      buildOfflineFallbackPayload(
+        "NETWORK_ERROR",
         latencyMs,
-      },
+        "Failed to transcribe audio."
+      ),
       { status: 500 }
     );
   }

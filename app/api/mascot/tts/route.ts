@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { checkRateLimit, getClientIp } from "@/lib/mascot/guards";
+import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import {
   getCachedGreeting,
   isStandardGreeting,
@@ -8,6 +8,7 @@ import {
 } from "@/lib/mascot/greetingCache";
 import { sanitizeTextForTTS } from "@/lib/mascot/normalizer";
 import {
+  buildOfflineFallbackPayload,
   resolveMascotSpeaker,
   SarvamSttError,
   synthesizeSpeech,
@@ -30,7 +31,7 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkRateLimit(ip, {
     bucket: "mascot-tts",
     windowMs: 60_000,
-    maxRequests: 45,
+    maxRequests: resolveRouteRateLimit("mascot-tts", 45),
   });
 
   if (!rateLimit.allowed) {
@@ -167,11 +168,7 @@ export async function POST(request: NextRequest) {
         `[Mascot TTS] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
       return NextResponse.json(
-        {
-          errorCode: error.errorCode,
-          message: error.message,
-          latencyMs,
-        },
+        buildOfflineFallbackPayload(error.errorCode, latencyMs, error.message),
         { status: error.httpStatus }
       );
     }
@@ -187,11 +184,11 @@ export async function POST(request: NextRequest) {
       error instanceof Error ? error.message : "Unknown error"
     );
     return NextResponse.json(
-      {
-        errorCode: "NETWORK_ERROR",
-        message: "Unable to synthesize speech right now.",
+      buildOfflineFallbackPayload(
+        "NETWORK_ERROR",
         latencyMs,
-      },
+        "Unable to synthesize speech right now."
+      ),
       { status: 500 }
     );
   }

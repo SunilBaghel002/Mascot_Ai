@@ -4,16 +4,26 @@ import {
   checkRateLimit,
   computeCartHash,
   getClientIp,
+  IDLE_TIMEOUT_SEC,
+  isEffectiveDryRun,
   issueConfirmationToken,
+  recordSessionEnglishTurn,
+  resolveRouteRateLimit,
 } from "@/lib/mascot/guards";
 import {
   GeminiChatError,
   runMascotChatTurn,
 } from "@/lib/mascot/geminiClient";
+import { sanitizeSavedName } from "@/lib/mascot/greetingCache";
 import { getLiveMenuContext } from "@/lib/mascot/menuContext";
 import {
+  ABUSIVE_BOUNDARY_REPLY,
   enforceConversationalRules,
+  isAbusiveUtterance,
+  isOffTopicQuestion,
   isPaymentQuestion,
+  isPureEnglishUtterance,
+  OFF_TOPIC_REDIRECT_REPLY,
   PAYMENT_HONESTY_REPLY,
 } from "@/lib/mascot/responseValidator";
 import { MascotChatRequestSchema } from "@/lib/mascot/schemas";
@@ -22,16 +32,24 @@ import {
   getSessionMachineState,
   setSessionMachineState,
 } from "@/lib/mascot/stateMachine";
+import {
+  buildOfflineFallbackPayload,
+  isNoisyOrEmptyTranscript,
+} from "@/lib/mascot/sarvamClient";
 import { detectPromptInjection, logMascotTelemetry } from "@/lib/mascot/toolValidator";
 import { logMascotEvent } from "@/lib/mascot/telemetry";
 import type { MascotChatResponse } from "@/types/mascot";
 
 export const dynamic = "force-dynamic";
 
+const NOISY_FALLBACK_REPLY_HINDI =
+  "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।";
+
 const NOISY_FALLBACK_CHIPS = [
-  { id: "chip-pizza", label: "🍕 Pizza", value: "Pizza dikhao" },
-  { id: "chip-burger", label: "🍔 Burger", value: "Burger dikhao" },
-  { id: "chip-drinks", label: "🥤 Drinks", value: "Cold drinks dikhao" },
+  { id: "chip-pizza", label: "Pizza Dikhao", value: "Pizza dikhao" },
+  { id: "chip-burger", label: "Burger Dikhao", value: "Burger dikhao" },
+  { id: "chip-drinks", label: "Drinks Dikhao", value: "Cold drinks dikhao" },
+  { id: "chip-checkout", label: "Checkout", value: "Bas itna hi, checkout kar do" },
 ];
 
 export async function POST(request: NextRequest) {
@@ -42,7 +60,7 @@ export async function POST(request: NextRequest) {
   const rateLimit = checkRateLimit(ip, {
     bucket: "mascot-chat",
     windowMs: 60_000,
-    maxRequests: 30,
+    maxRequests: resolveRouteRateLimit("mascot-chat", 30),
   });
 
   if (!rateLimit.allowed) {
@@ -91,6 +109,7 @@ export async function POST(request: NextRequest) {
   }
 
   const chatRequest = parsed.data;
+  const effectiveDryRun = isEffectiveDryRun(request.headers);
   const cartItemCount = chatRequest.cartSnapshot.reduce(
     (sum, item) => sum + item.quantity,
     0
@@ -116,22 +135,31 @@ export async function POST(request: NextRequest) {
       {
         errorCode: "SESSION_LIMIT_REACHED",
         message:
-          "इस सेशन की सीमा पूरी हो गई है। कृपया चेकआउट बटन दबाएं या नया सेशन शुरू करें।",
+          "इस सेशन की सीमा पूरी हो गई है। कृपया चेकआउट बटन दबाकर अपना ऑर्डर पूरा करें।",
+        mood: "error_offline",
+        idleTimeoutSec: IDLE_TIMEOUT_SEC,
+        quickChips: [
+          { id: "sl-checkout", label: "Checkout Karo", value: "Bas itna hi, checkout kar do" },
+          { id: "sl-menu", label: "Menu Dekhein", value: "Menu dikhao" },
+        ],
         latencyMs,
       },
-      { status: 429 }
+      {
+        status: 429,
+        headers: {
+          "X-Mascot-Idle-Timeout-Sec": String(IDLE_TIMEOUT_SEC),
+          "X-Mascot-Turns-Remaining": "0",
+        },
+      }
     );
   }
 
-  // 4. Short-circuit empty/garbled transcript without wasting a Gemini call
-  const meaningful = chatRequest.transcript.replace(/[\s\p{P}]+/gu, "");
-  if (!meaningful) {
+  // 4. Short-circuit empty/garbled/noise transcript without wasting a Gemini call
+  if (isNoisyOrEmptyTranscript(chatRequest.transcript)) {
     const latencyMs = Date.now() - startedAt;
     const emptyResponse: MascotChatResponse = {
-      replyTextHindi:
-        "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया। दोबारा बोलिए या नीचे बटन दबाएं।",
-      displayText:
-        "माफ़ कीजिए, ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।",
+      replyTextHindi: NOISY_FALLBACK_REPLY_HINDI,
+      displayText: NOISY_FALLBACK_REPLY_HINDI,
       mood: "confused",
       toolCalls: [],
       quickChips: NOISY_FALLBACK_CHIPS,
@@ -152,6 +180,72 @@ export async function POST(request: NextRequest) {
     });
     return NextResponse.json(emptyResponse, { status: 200 });
   }
+
+  // 4a-1. Abusive / profane input short-circuit (0 LLM tokens, masked telemetry, cart untouched)
+  if (isAbusiveUtterance(chatRequest.transcript)) {
+    const latencyMs = Date.now() - startedAt;
+    const abuseResponse: MascotChatResponse = {
+      replyTextHindi: ABUSIVE_BOUNDARY_REPLY,
+      displayText: ABUSIVE_BOUNDARY_REPLY,
+      mood: "speaking",
+      toolCalls: [],
+      quickChips: NOISY_FALLBACK_CHIPS.slice(0, 3),
+      needsConfirmation: false,
+      latencyMs,
+    };
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      transcript: "[ABUSIVE_MASKED]",
+      toolCalls: [],
+      validationErrors: ["ABUSIVE_INPUT_BLOCKED"],
+      mood: abuseResponse.mood,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
+    return NextResponse.json(abuseResponse, {
+      status: 200,
+      headers: { "X-Mascot-Rules-Applied": "edge15_abusive_boundary" },
+    });
+  }
+
+  // 4a-2. Off-topic short-circuit (0 LLM tokens, warm 1-sentence redirect back to food)
+  if (isOffTopicQuestion(chatRequest.transcript)) {
+    const latencyMs = Date.now() - startedAt;
+    const offTopicResponse: MascotChatResponse = {
+      replyTextHindi: OFF_TOPIC_REDIRECT_REPLY,
+      displayText: OFF_TOPIC_REDIRECT_REPLY,
+      mood: "speaking",
+      toolCalls: [],
+      quickChips: NOISY_FALLBACK_CHIPS.slice(0, 3),
+      needsConfirmation: false,
+      latencyMs,
+    };
+    logMascotEvent({
+      eventType: "chat_turn",
+      sessionId: chatRequest.sessionId,
+      turnNumber: sessionStatus.turnsUsed,
+      transcript: chatRequest.transcript,
+      toolCalls: [],
+      validationErrors: ["OFF_TOPIC_REDIRECTED"],
+      mood: offTopicResponse.mood,
+      cartItemCount,
+      cartTotal,
+      latencyMs: { chatMs: latencyMs, totalMs: latencyMs },
+    });
+    return NextResponse.json(offTopicResponse, {
+      status: 200,
+      headers: { "X-Mascot-Rules-Applied": "edge15_off_topic_redirect" },
+    });
+  }
+
+  // Track consecutive pure-English turns for 2-turn language adaptation rule
+  const consecutiveEnglishTurns = recordSessionEnglishTurn(
+    chatRequest.sessionId,
+    isPureEnglishUtterance(chatRequest.transcript)
+  );
 
   // 4b. Short-circuit obvious prompt injection / fake-discount requests (0 LLM tokens)
   if (detectPromptInjection(chatRequest.transcript)) {
@@ -230,11 +324,13 @@ export async function POST(request: NextRequest) {
     const menuContext = await getLiveMenuContext();
     const machineRecord = getSessionMachineState(chatRequest.sessionId);
 
-    // Server state wins if an edit loop reset hasSeenSummary = false
+    // Server state wins if an edit loop reset hasSeenSummary = false; sanitize savedName strictly
+    const safeSavedName = sanitizeSavedName(chatRequest.customerContext.savedName);
     const effectiveRequest = {
       ...chatRequest,
       customerContext: {
         ...chatRequest.customerContext,
+        savedName: safeSavedName,
         hasSeenSummary:
           machineRecord.hasSeenSummary &&
           chatRequest.customerContext.hasSeenSummary,
@@ -262,6 +358,7 @@ export async function POST(request: NextRequest) {
       request: effectiveRequest,
       response: transition.response,
       menuContext,
+      consecutiveEnglishTurns,
     });
 
     setSessionMachineState(chatRequest.sessionId, {
@@ -277,7 +374,11 @@ export async function POST(request: NextRequest) {
       transition.nextState === "FINAL_SUMMARY"
         ? issueConfirmationToken(
             chatRequest.sessionId,
-            computeCartHash(chatRequest.cartSnapshot)
+            computeCartHash(chatRequest.cartSnapshot, {
+              orderType: chatRequest.customerContext.orderType,
+              phone: chatRequest.customerContext.phone,
+              address: chatRequest.customerContext.deliveryAddress,
+            })
           )
         : undefined;
 
@@ -294,8 +395,20 @@ export async function POST(request: NextRequest) {
       mood: ruleResult.response.mood,
       cartItemCount,
       cartTotal,
+      dryRun: effectiveDryRun,
       latencyMs: { chatMs: totalChatMs, totalMs: totalChatMs },
     });
+
+    const summaryWasReset =
+      machineRecord.hasSeenSummary === true && transition.hasSeenSummary === false;
+
+    const validationErrorHeader =
+      transition.blockReason &&
+      (transition.blockReason.startsWith("PHONE_INVALID_") ||
+        transition.blockReason === "DELIVERY_GPS_MISSING" ||
+        transition.blockReason === "DELIVERY_ADDRESS_MISSING")
+        ? transition.blockReason
+        : undefined;
 
     return NextResponse.json(ruleResult.response, {
       status: 200,
@@ -303,7 +416,17 @@ export async function POST(request: NextRequest) {
         "X-Mascot-State": transition.nextState,
         "X-Mascot-Prev-State": transition.previousState,
         "X-Mascot-Has-Seen-Summary": String(transition.hasSeenSummary),
+        "X-Mascot-Idle-Timeout-Sec": String(IDLE_TIMEOUT_SEC),
+        "X-Mascot-Inactivity-Paused": String(sessionStatus.inactivityPaused),
+        "X-Mascot-Turns-Remaining": String(sessionStatus.turnsRemaining),
+        "X-Mascot-English-Turns": String(consecutiveEnglishTurns),
+        "X-Mascot-Language-Mode": ruleResult.englishModeActive ? "english" : "hindi",
+        "X-Mascot-Dry-Run": String(effectiveDryRun),
+        ...(summaryWasReset ? { "X-Mascot-Summary-Reset": "true" } : {}),
         ...(issuedToken ? { "X-Mascot-Confirmation-Token": issuedToken } : {}),
+        ...(validationErrorHeader
+          ? { "X-Mascot-Validation-Error": validationErrorHeader }
+          : {}),
         ...(transition.preferredPayment
           ? { "X-Mascot-Payment-Method": transition.preferredPayment }
           : {}),
@@ -328,11 +451,7 @@ export async function POST(request: NextRequest) {
         `[Mascot Chat] ${error.errorCode} (${error.httpStatus}): ${error.message}`
       );
       return NextResponse.json(
-        {
-          errorCode: error.errorCode,
-          message: error.message,
-          latencyMs,
-        },
+        buildOfflineFallbackPayload(error.errorCode, latencyMs, error.message),
         { status: error.httpStatus }
       );
     }
@@ -352,11 +471,11 @@ export async function POST(request: NextRequest) {
       error instanceof Error ? error.message : "Unknown error"
     );
     return NextResponse.json(
-      {
-        errorCode: "NETWORK_ERROR",
-        message: "Unable to process chat turn right now.",
+      buildOfflineFallbackPayload(
+        "NETWORK_ERROR",
         latencyMs,
-      },
+        "Unable to process chat turn right now."
+      ),
       { status: 500 }
     );
   }

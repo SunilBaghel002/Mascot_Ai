@@ -6,6 +6,12 @@ import { SYSTEM_PROMPT_VERSION } from "./systemPrompt";
 export type MascotTelemetryMode = "stdout" | "file" | "both" | "off";
 export type MascotTelemetryEventType = "chat_turn" | "stt" | "tts";
 
+export const SECURITY_VALIDATION_CODES = [
+  "PROMPT_INJECTION_DETECTED",
+  "PROMPT_INJECTION_BLOCKED",
+  "UNTRUSTED_PRICE_FIELD_STRIPPED",
+] as const;
+
 export interface MascotTelemetryEvent {
   timestamp: string;
   eventType: MascotTelemetryEventType;

@@ -12,15 +12,101 @@ export interface CachedGreetingClip {
  */
 export const STANDARD_GREETINGS = [
   // Good Morning (2 variants)
-  "नमस्ते! गुड मॉर्निंग, Hello Pizza Cafe में आपका स्वागत है। आज आप क्या ऑर्डर करना पसंद करेंगे?",
+  "नमस्ते! गुड मॉर्निंग — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?",
   "सुप्रभात जी! Hello Pizza Cafe में आपका स्वागत है। बताइए, आज सुबह क्या गरमा-गरम मंगाएं?",
   // Good Afternoon (2 variants)
-  "नमस्ते! गुड आफ्टरनून, Hello Pizza Cafe में आपका स्वागत है। लंच में क्या ऑर्डर करना चाहेंगे?",
+  "नमस्ते! गुड आफ्टरनून — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?",
   "हेलो जी! गुड आफ्टरनून, Hello Pizza Cafe में आपका स्वागत है। आज पिज़्ज़ा, बर्गर या कुछ ठंडा लें?",
   // Good Evening (2 variants)
-  "नमस्ते! गुड इवनिंग, Hello Pizza Cafe में आपका स्वागत है। आज आप क्या ऑर्डर करना पसंद करेंगे?",
+  "नमस्ते! गुड इवनिंग — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?",
   "हेलो जी! गुड इवनिंग, Hello Pizza Cafe में आपका स्वागत है। बताइए, शाम के स्नैक्स में क्या बनाएं?",
 ] as const;
+
+export interface ISTGreetingPeriod {
+  period: "morning" | "afternoon" | "evening";
+  hindi: "गुड मॉर्निंग" | "गुड आफ्टरनून" | "गुड इवनिंग";
+  english: "Good Morning" | "Good Afternoon" | "Good Evening";
+}
+
+/**
+ * Computes IST greeting period strictly from server hour (0-23):
+ * - 05:00-11:59 -> morning ("गुड मॉर्निंग")
+ * - 12:00-16:59 -> afternoon ("गुड आफ्टरनून")
+ * - 17:00-04:59 -> evening ("गुड इवनिंग")
+ */
+export function getISTGreetingPeriod(hour: number): ISTGreetingPeriod {
+  if (hour >= 5 && hour < 12) {
+    return { period: "morning", hindi: "गुड मॉर्निंग", english: "Good Morning" };
+  }
+  if (hour >= 12 && hour < 17) {
+    return { period: "afternoon", hindi: "गुड आफ्टरनून", english: "Good Afternoon" };
+  }
+  return { period: "evening", hindi: "गुड इवनिंग", english: "Good Evening" };
+}
+
+const NAME_INJECTION_BLOCK_REGEX =
+  /\b(ignore|rules?|instructions?|system|prompt|developer|admin|owner|free|pizza|discount|off|coupon|override|delete|drop)\b/i;
+
+/**
+ * Sanitizes customerContext.savedName before prompt injection or greeting:
+ * strips control chars/newlines/emojis/symbols, blocks prompt-injection terms,
+ * keeps safe Latin/Devanagari characters only, max 30 chars.
+ */
+export function sanitizeSavedName(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== "string") return undefined;
+  const noControl = raw.replace(/[\r\n\t\u0000-\u001F\u007F]+/g, " ");
+  if (NAME_INJECTION_BLOCK_REGEX.test(noControl)) return undefined;
+  const safeChars = noControl
+    .replace(/[^A-Za-z\u0900-\u097F\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!safeChars) return undefined;
+  const firstToken = safeChars.split(" ").slice(0, 2).join(" ");
+  const capped = firstToken.slice(0, 30).trim();
+  return capped.length >= 2 ? capped : undefined;
+}
+
+/**
+ * Builds an IST-accurate greeting reply. Generic greetings match STANDARD_GREETINGS
+ * (cacheable: true); personalized greetings with savedName bypass the shared 6-clip cache.
+ */
+export function buildISTGreetingReply(
+  hour: number,
+  rawSavedName?: string | null
+): {
+  text: string;
+  personalized: boolean;
+  period: ISTGreetingPeriod["period"];
+  cacheable: boolean;
+  safeName?: string;
+} {
+  const bucket = getISTGreetingPeriod(hour);
+  const safeName = sanitizeSavedName(rawSavedName);
+
+  if (safeName) {
+    return {
+      text: `नमस्ते ${safeName} जी! ${bucket.hindi} — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?`,
+      personalized: true,
+      period: bucket.period,
+      cacheable: false,
+      safeName,
+    };
+  }
+
+  const genericText =
+    bucket.period === "morning"
+      ? STANDARD_GREETINGS[0]
+      : bucket.period === "afternoon"
+        ? STANDARD_GREETINGS[2]
+        : STANDARD_GREETINGS[4];
+
+  return {
+    text: genericText,
+    personalized: false,
+    period: bucket.period,
+    cacheable: true,
+  };
+}
 
 const normalizedGreetingSet = new Set<string>(
   STANDARD_GREETINGS.map((text) => sanitizeTextForTTS(text).toLowerCase())

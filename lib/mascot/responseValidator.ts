@@ -1,3 +1,4 @@
+import { buildISTGreetingReply } from "./greetingCache";
 import type { LiveMenuContext } from "./menuContext";
 import { formatPhoneForSpeech, sanitizeTextForTTS } from "./normalizer";
 import synonyms from "./synonyms.json";
@@ -16,6 +17,50 @@ export const PAYMENT_HONESTY_REPLY =
 
 export const CUSTOMER_INFO_ASK_HINDI =
   "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?";
+
+export const OFF_TOPIC_REDIRECT_REPLY =
+  "मैं तो बस Hello Pizza Cafe के गरमा-गरम खाने का एक्सपर्ट हूँ जी — बताइए आज क्या ऑर्डर करना चाहेंगे?";
+
+export const ABUSIVE_BOUNDARY_REPLY =
+  "माफ़ कीजिए जी, मैं आपके फ़ूड ऑर्डर में मदद करने के लिए यहाँ हूँ — बताइए आज क्या मंगाना चाहेंगे?";
+
+const DEVANAGARI_SCRIPT_REGEX = /[\u0900-\u097F]/;
+const HINGLISH_MARKER_REGEX =
+  /\b(dikhao|dikhaiye|de\s*do|kar\s*do|chahiye|chahie|kya|hai|hain|nahi|nahin|nhi|haan|hanji|mera|meri|mere|aap|aapke|aur|wala|wali|batao|bataiye|bhej|hata|daal|dal|peene|thanda|bhai|bhaiya|rupaye|rupaya|kitne|kaun|kaisa|kaisi|karna|karo|le|lena|khana)\b/i;
+const ENGLISH_MARKER_REGEX =
+  /\b(can|could|would|please|show|see|menu|give|want|like|add|remove|order|change|update|what|how|where|which|the|my|me|you|your|is|are|do|does|english|speak|pizzas?|burgers?|drinks?|veg|checkout|summary|bill|delivery|pickup|table|confirm|hello|hi|good)\b/i;
+
+/**
+ * Lightweight deterministic detector for pure English utterances
+ * (Latin script, English markers, zero Devanagari, and not Hinglish food phrasing).
+ */
+export function isPureEnglishUtterance(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (DEVANAGARI_SCRIPT_REGEX.test(clean)) return false;
+  if (HINGLISH_MARKER_REGEX.test(clean)) return false;
+  if (!/[a-zA-Z]/.test(clean)) return false;
+  return ENGLISH_MARKER_REGEX.test(clean);
+}
+
+const OFF_TOPIC_REGEX =
+  /\b(weather|mausam|temperature|rain|barish|cricket|ipl|match\s*score|score\s*kya|homework|essay|poem|joke|news|politics|election|president|prime\s*minister|stock\s*market|bitcoin|crypto)\b|(मौसम|बारिश|क्रिकेट|स्कोर|होमवर्क|कविता|जोक|चुटकुला|समाचार|राजनीति)/i;
+
+const FOOD_ORDER_HINT_REGEX =
+  /\b(pizza|burger|pasta|drink|coke|coffee|fries|garlic\s*bread|sides|menu|order|cart|checkout|bill|delivery|pickup|dine)\b|(पिज़्ज़ा|पिज्जा|बर्गर|पास्ता|कोल्ड|कॉफ़ी|ऑर्डर|कार्ट|बिल|मेनू)/i;
+
+export function isOffTopicQuestion(text: string): boolean {
+  const clean = text.trim();
+  if (!clean || FOOD_ORDER_HINT_REGEX.test(clean)) return false;
+  return OFF_TOPIC_REGEX.test(clean);
+}
+
+const ABUSIVE_REGEX =
+  /(?:\b(?:idiot|stupid|bastard|asshole|fuck|fucking|shit|bitch|dumbass|moron|shut\s*up|bewakoof|gadha|kamina|harami|chutiya|madarchod|bhenchod|bsdk|bakwas\s+band)\b|बेवकूफ|गधा|कमीना|हरामी|चूतिया|बकवास\s+बंद|गाली)/i;
+
+export function isAbusiveUtterance(text: string): boolean {
+  return ABUSIVE_REGEX.test(text);
+}
 
 const PAYMENT_QUESTION_REGEX =
   /(razorpay|google\s*pay|gpay|phonepe|paytm|online\s*pay|credit\s*card|debit\s*card|net\s*banking|abhi\s+pay|payment\s+kaise|kaise\s+pay|ऑनलाइन\s+पेमेंट|कार्ड\s+से|पेटीएम|फोनपे|गूगल\s*पे|upi\s*(?:se\s*)?(?:abhi|kar\s*sakt|chal|hai\s*kya|online|\?))/i;
@@ -244,12 +289,41 @@ function buildAuthoritativePriceReply(
  * 6. Payment honesty (handled pre-LLM & verified here)
  * 7. Dual-script clean output (`replyTextHindi` for TTS, `displayText` caption)
  */
+const INVENTED_GREETING_NAME_REGEX =
+  /(?:नमस्ते|हेलो|हैलो)\s+(?!जी\b)[A-Za-z\u0900-\u097F]{2,24}\s+जी\s*[!,।]/u;
+
+const COMMON_INVENTED_NAMES_REGEX =
+  /(?:^|[\s,!?।])(?:rahul|amit|priya|rohit|aman|neha|pooja|ankit|vijay|sanjay|राहुल|अमित|प्रिया|रोहित|अमन|नेहा|पूजा|अंकित)(?:$|\s+जी|[\s,!?।])/iu;
+
+/**
+ * Prevents hallucinated customer names on GREETING turns when savedName is absent.
+ */
+export function scrubInventedGreetingName(
+  replyText: string,
+  istHour: number,
+  hasSavedName: boolean
+): { text: string; replaced: boolean } {
+  if (hasSavedName) return { text: replyText, replaced: false };
+  if (
+    INVENTED_GREETING_NAME_REGEX.test(replyText) ||
+    COMMON_INVENTED_NAMES_REGEX.test(replyText)
+  ) {
+    return {
+      text: buildISTGreetingReply(istHour, undefined).text,
+      replaced: true,
+    };
+  }
+  return { text: replyText, replaced: false };
+}
+
 export function enforceConversationalRules(params: {
   request: MascotChatRequest;
   response: MascotChatResponse;
   menuContext: LiveMenuContext;
-}): RuleEnforcementResult {
-  const { request, menuContext } = params;
+  consecutiveEnglishTurns?: number;
+}): RuleEnforcementResult & { englishModeActive: boolean } {
+  const { request, menuContext, consecutiveEnglishTurns = 0 } = params;
+  const englishModeActive = consecutiveEnglishTurns >= 2;
   const rulesApplied: string[] = [];
   let toolCalls = [...params.response.toolCalls];
   let replyHindi = params.response.replyTextHindi;
@@ -261,6 +335,7 @@ export function enforceConversationalRules(params: {
     rulesApplied.push("rule6_payment_honesty");
     return {
       rulesApplied,
+      englishModeActive,
       response: {
         ...params.response,
         replyTextHindi: sanitizeTextForTTS(PAYMENT_HONESTY_REPLY),
@@ -348,6 +423,23 @@ export function enforceConversationalRules(params: {
     rulesApplied.push("rule5_grouped_phone_format");
   }
 
+  // Rule 2b (Edge #16) — Never invent customer names on GREETING when savedName is absent
+  if (
+    (mood === "greeting" || request.history.length === 0) &&
+    !request.customerContext.savedName
+  ) {
+    const scrubbed = scrubInventedGreetingName(
+      replyHindi,
+      menuContext.istTimestamp.hour,
+      false
+    );
+    if (scrubbed.replaced) {
+      replyHindi = scrubbed.text;
+      displayText = scrubbed.text;
+      rulesApplied.push("edge16_invented_name_scrubbed");
+    }
+  }
+
   // Rule 1 — Short & Punchy (max 2 sentences, <= 260 chars target for TTS)
   const shortHindi = enforceShortReply(replyHindi, 2, 260);
   if (shortHindi.trimmed) {
@@ -367,6 +459,7 @@ export function enforceConversationalRules(params: {
 
   return {
     rulesApplied,
+    englishModeActive,
     response: {
       ...params.response,
       replyTextHindi: sanitizedHindi,
