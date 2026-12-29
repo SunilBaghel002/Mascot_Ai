@@ -2,11 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   checkAndRecordSessionTurn,
   checkRateLimit,
-  computeCartHash,
   getClientIp,
   IDLE_TIMEOUT_SEC,
   isEffectiveDryRun,
-  issueConfirmationToken,
   recordSessionEnglishTurn,
   resolveRouteRateLimit,
 } from "@/lib/mascot/guards";
@@ -27,6 +25,17 @@ import {
   OFF_TOPIC_REDIRECT_REPLY,
   PAYMENT_HONESTY_REPLY,
 } from "@/lib/mascot/responseValidator";
+import { buildProposalFromMenuItem } from "@/lib/mascot/cartPlan";
+import { cartPlanTurn } from "@/lib/mascot/cartPlanTurn";
+import { checkoutTurn } from "@/lib/mascot/checkout";
+import { isExtraRemoval } from "@/lib/mascot/extraIntent";
+import {
+  addonNoun,
+  classifyAddonScope,
+  isAmbiguousRemovalPronoun,
+  isExplicitWholeItemRemoval,
+} from "@/lib/mascot/semanticIntent";
+import { referencedItems, resolveReference } from "@/lib/mascot/references";
 import { MascotChatRequestSchema } from "@/lib/mascot/schemas";
 import {
   evaluateStateTransition,
@@ -110,6 +119,9 @@ export async function POST(request: NextRequest) {
   }
 
   const chatRequest = parsed.data;
+  if (chatRequest.journey && !/^mascot-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(chatRequest.sessionId)) {
+    return NextResponse.json({ errorCode: "VALIDATION_FAILED", message: "Invalid conversation." }, { status: 400 });
+  }
   const effectiveDryRun = isEffectiveDryRun(request.headers);
   const cartItemCount = chatRequest.cartSnapshot.reduce(
     (sum, item) => sum + item.quantity,
@@ -322,8 +334,20 @@ export async function POST(request: NextRequest) {
 
   // 5. Load live menu context + enforce server-side Conversation State Machine + Rules 1-7
   try {
-    const menuContext = await getLiveMenuContext();
     const machineRecord = getSessionMachineState(chatRequest.sessionId);
+    const plan = await cartPlanTurn(chatRequest, machineRecord, effectiveDryRun, startedAt);
+    if (plan) return plan;
+    const checkout = await checkoutTurn(chatRequest, machineRecord, effectiveDryRun, startedAt);
+    if (checkout) return checkout;
+    const menuContext = await getLiveMenuContext();
+    const journey = chatRequest.journey;
+    const contextual = resolveReference(chatRequest, menuContext);
+    if (contextual && !contextual.toolCalls.length) {
+      setSessionMachineState(chatRequest.sessionId, { state: "BROWSING", hasSeenSummary: false });
+      return NextResponse.json(contextual, { headers: {
+        "X-Mascot-State": "BROWSING", "X-Mascot-Route-Path": "reference", "X-Mascot-Dry-Run": String(effectiveDryRun),
+      } });
+    }
 
     // Server state wins if an edit loop reset hasSeenSummary = false; sanitize savedName strictly
     const safeSavedName = sanitizeSavedName(chatRequest.customerContext.savedName);
@@ -374,11 +398,13 @@ export async function POST(request: NextRequest) {
         latencyMs: { chatMs: fpLatency, totalMs: fpLatency },
       });
       return NextResponse.json(
-        { ...fastPathHit.response, latencyMs: fpLatency },
+        { ...fastPathHit.response, latencyMs: fpLatency,
+          references: referencedItems(fastPathHit.response, menuContext) },
         {
           status: 200,
           headers: {
             "X-Mascot-State": fastPathHit.nextState,
+            "X-Mascot-Route-Path": "fast_path",
             "X-Mascot-Prev-State": machineRecord.state,
             "X-Mascot-Has-Seen-Summary": String(fastPathHit.hasSeenSummary),
             "X-Mascot-Fast-Path": "true",
@@ -402,17 +428,28 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const rawResponse = await runMascotChatTurn({
+    const rawResponse = contextual ?? await runMascotChatTurn({
       request: effectiveRequest,
       menuContext,
       currentState: machineRecord.state,
       consecutiveEnglishTurns,
     });
 
+    // A split model swap could remove the source before the destination is valid.
+    if (journey && rawResponse.toolCalls.some(t => t.name === "removeFromCart" ||
+      (t.name === "updateCartItem" && t.args.quantity === 0)) &&
+      rawResponse.toolCalls.some(t => t.name === "addToCart" || t.name === "openItemOptions")) {
+      const message = "Which cart line and replacement pizza should I use? Your cart is unchanged.";
+      setSessionMachineState(chatRequest.sessionId, { state: "BROWSING", hasSeenSummary: false });
+      return NextResponse.json({ displayText: message, replyTextHindi: message, mood: "speaking",
+        toolCalls: [], quickChips: [], needsConfirmation: false, pending: "other",
+        latencyMs: Date.now() - startedAt }, { headers: { "X-Mascot-State": "BROWSING", "X-Mascot-Route-Path": "split_swap_blocked" } });
+    }
+
     const transition = evaluateStateTransition({
       previousState: machineRecord.state,
       previousHasSeenSummary: machineRecord.hasSeenSummary,
-      activeItemId: machineRecord.activeItemId,
+      activeItemId: machineRecord.activeItemId ?? journey?.activeItemId,
       pendingAddOnNames: machineRecord.pendingAddOnNames,
       preferredPayment: machineRecord.preferredPayment,
       request: effectiveRequest,
@@ -440,26 +477,144 @@ export async function POST(request: NextRequest) {
       ruleResult.response.displayText = englishModalPrompt;
     }
 
+    const result = ruleResult.response;
+    result.references = referencedItems(result, menuContext);
+    const added = result.toolCalls.some(t => t.name === "addToCart");
+    const cartEdited = added || result.toolCalls.some(t => t.name === "removeFromCart" || t.name === "updateCartItem");
+    if (added && transition.nextState === "CART_UPDATED" && !result.toolCalls.some(t => t.name === "openItemOptions")) {
+      const message = result.displayText.replace(/[^.!।?]*(?:checkout|check out|चेकआउट)[^.!।?]*\?$/i, "").trim();
+      if (!message.endsWith("?")) {
+        result.replyTextHindi = result.displayText = message + " Would you like to check out?";
+        result.pending = "checkout";
+      }
+    }
+    // A model may suggest a review but never acknowledge a transaction.
+    if (!cartEdited && transition.nextState === "FINAL_SUMMARY" && journey && result.toolCalls.some(t =>
+      t.name === "showOrderSummary" || t.name === "requestOrderConfirmation")) {
+      const info = result.toolCalls.filter(t => t.name === "setCustomerInfo" || t.name === "setOrderType");
+      const customerContext = { ...chatRequest.customerContext };
+      for (const tool of info) Object.assign(customerContext, tool.args);
+      const review = await checkoutTurn({ ...chatRequest, customerContext }, machineRecord, effectiveDryRun, startedAt, true);
+      if (review) return NextResponse.json({ ...await review.json(), toolCalls: info }, {
+        headers: review.headers, status: review.status,
+      });
+    }
+    if (result.mood === "order_confirmed" ||
+      /(?:order.{0,35}(?:placed|confirmed|submitted|successful|sent to)|(?:placed|confirmed|submitted) (?:your |the )?order|ऑर्डर.{0,35}(?:हो गया|कर दिया|भेज दिया)|order (?:id|number)\b)/i.test(result.displayText)) {
+      result.mood = "speaking";
+      result.pending = "other";
+      result.replyTextHindi = result.displayText = "Use ‘What did I order?’ to check the last order or ‘Show my cart’ to review your cart.";
+    }
+    // Never allow a free-form model reply to claim add-ons were removed/doubled without a real cart edit.
+    if (
+      !cartEdited &&
+      /(?:(?:all|your|the)\s+)?(?:add[\s-]*ons?|toppings?|extras?)\s+(?:have\s+been|are|were|successfully)\s+(?:removed|deleted|cleared|doubled|updated)|(?:removed|deleted|doubled)\s+(?:all|your|the)\s+(?:add[\s-]*ons?|toppings?|extras?)|(?:सारे|सभी).{0,15}(?:ऐड|एड)[\s-]*ऑन.{0,20}(?:हटा|दोगुन|डबल)\s*(?:दिए|कर\s*दिए)/i.test(
+        result.displayText
+      )
+    ) {
+      const hasExtras = chatRequest.cartSnapshot.some((line) => line.addOns.length > 0);
+      const honest = hasExtras
+        ? "No add-ons were changed yet. Say 'remove all add-ons' or 'double all add-ons' to update your cart."
+        : "Your cart currently has no add-ons.";
+      result.mood = "speaking";
+      result.pending = "other";
+      result.replyTextHindi = result.displayText = honest;
+    }
+
+    // Safety gate: never let a generic LLM commit a base-only item when the user requested add-ons!
+    let routePath = "llm_generic";
+    // Destructive guard: never let a generic LLM delete a whole pizza when the request is
+    // add-on focused, an ambiguous pronoun, or an unresolved add-on removal!
+    if (
+      journey &&
+      result.toolCalls.some(
+        (t) => t.name === "removeFromCart" || (t.name === "updateCartItem" && t.args.quantity === 0),
+      ) &&
+      !isExplicitWholeItemRemoval(chatRequest.transcript) &&
+      (journey.focus?.targetKind === "addons" ||
+        isAmbiguousRemovalPronoun(chatRequest.transcript) ||
+        isExtraRemoval(chatRequest.transcript, chatRequest.cartSnapshot))
+    ) {
+      result.toolCalls = [];
+      result.pending = "other";
+      result.needsConfirmation = false;
+      result.mood = "speaking";
+      result.replyTextHindi = result.displayText = "Do you mean the add-ons or the whole pizza?";
+      routePath = "destructive_guard_blocked";
+    }
+    const userAddonScope = classifyAddonScope(chatRequest.transcript.toLowerCase());
+    const userRequestedAddons =
+      addonNoun.test(chatRequest.transcript) ||
+      userAddonScope.scope === "all_compatible" ||
+      userAddonScope.scope === "highest_priced";
+    if (journey && userRequestedAddons) {
+      const bareAdd = result.toolCalls.find((t) => {
+        if (t.name !== "addToCart" || (t.args.addOns?.length ?? 0) > 0) return false;
+        const dbItem = menuContext.items.find((i) => i.id === t.args.menuItemId);
+        return Boolean(dbItem && dbItem.addOns.length > 0);
+      });
+      if (bareAdd && bareAdd.name === "addToCart") {
+        result.toolCalls = [];
+        result.pending = "other";
+        result.needsConfirmation = false;
+        result.mood = "speaking";
+        const proposal = buildProposalFromMenuItem({
+          sessionId: chatRequest.sessionId,
+          cartId: journey.cartId,
+          cart: chatRequest.cartSnapshot,
+          menu: menuContext,
+          menuItemId: bareAdd.args.menuItemId,
+          variantId: bareAdd.args.variantId,
+          transcript: chatRequest.transcript,
+        });
+        if (proposal) result.plan = proposal;
+        result.replyTextHindi = result.displayText =
+          "Please confirm which add-ons to include with this item before I add it to your cart.";
+        routePath = "llm_blocked_incomplete_addon";
+      }
+    }
+    // Persist a structured proposal whenever a generic LLM recommendation asks "Add it to your cart?"
+    if (
+      journey &&
+      !result.plan &&
+      !cartEdited &&
+      result.references?.length === 1 &&
+      /(?:कार्ट में (?:ऐड|जोड़)|add (?:it|this) to (?:your |the )?cart|क्या मैं इसे)/iu.test(
+        result.displayText
+      )
+    ) {
+      const recItem = menuContext.items.find((i) => i.id === result.references![0]);
+      const matchedVariant = recItem?.variants.find((v) =>
+        new RegExp(`\\b${v.name}\\b|${v.name === "Large" ? "लार्ज" : v.name === "Medium" ? "मीडियम" : v.name === "Small" ? "स्मॉल" : v.name}`, "iu").test(
+          result.displayText
+        )
+      );
+      if (recItem) {
+        const proposal = buildProposalFromMenuItem({
+          sessionId: chatRequest.sessionId,
+          cartId: journey.cartId,
+          cart: chatRequest.cartSnapshot,
+          menu: menuContext,
+          menuItemId: recItem.id,
+          variantId: matchedVariant?.id,
+          transcript: chatRequest.transcript,
+        });
+        if (proposal) {
+          result.plan = proposal;
+          routePath = "llm_with_proposal";
+        }
+      }
+    }
+
     setSessionMachineState(chatRequest.sessionId, {
       state: transition.nextState,
+      pendingCheckout: result.pending === "checkout",
       hasSeenSummary: transition.hasSeenSummary,
       activeItemId: transition.activeItemId,
       activeItemName: transition.activeItemName,
       pendingAddOnNames: transition.pendingAddOnNames,
       preferredPayment: transition.preferredPayment,
     });
-
-    const issuedToken =
-      transition.nextState === "FINAL_SUMMARY"
-        ? issueConfirmationToken(
-            chatRequest.sessionId,
-            computeCartHash(chatRequest.cartSnapshot, {
-              orderType: chatRequest.customerContext.orderType,
-              phone: chatRequest.customerContext.phone,
-              address: chatRequest.customerContext.deliveryAddress,
-            })
-          )
-        : undefined;
 
     const totalChatMs = Date.now() - startedAt;
     logMascotEvent({
@@ -493,6 +648,7 @@ export async function POST(request: NextRequest) {
       status: 200,
       headers: {
         "X-Mascot-State": transition.nextState,
+        "X-Mascot-Route-Path": routePath,
         "X-Mascot-Prev-State": transition.previousState,
         "X-Mascot-Has-Seen-Summary": String(transition.hasSeenSummary),
         "X-Mascot-Idle-Timeout-Sec": String(IDLE_TIMEOUT_SEC),
@@ -502,7 +658,6 @@ export async function POST(request: NextRequest) {
         "X-Mascot-Language-Mode": ruleResult.englishModeActive ? "english" : "hindi",
         "X-Mascot-Dry-Run": String(effectiveDryRun),
         ...(summaryWasReset ? { "X-Mascot-Summary-Reset": "true" } : {}),
-        ...(issuedToken ? { "X-Mascot-Confirmation-Token": issuedToken } : {}),
         ...(validationErrorHeader
           ? { "X-Mascot-Validation-Error": validationErrorHeader }
           : {}),

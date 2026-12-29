@@ -132,6 +132,7 @@ export type MascotToolCall =
 
 // ── API Contracts ──
 export interface MascotChatRequest {
+  journey?: import("@/lib/mascot/schemas").MascotChatRequestValue["journey"];
   sessionId: string;
   transcript: string;
   history: MascotHistoryTurn[]; // Max last 12 turns
@@ -148,7 +149,25 @@ export interface MascotChatRequest {
   };
 }
 
+export interface MascotReceipt {
+  orderNumber: string;
+  totalAmount: number;
+  status: string;
+  items: string[];
+}
+
 export interface MascotChatResponse {
+  plan?: import("@/lib/mascot/cartPlanSchema").PendingCartPlan;
+  edit?: import("@/lib/mascot/cartPlanSchema").CartEdit;
+  focus?: import("@/lib/mascot/cartPlanSchema").MascotFocus;
+  clearLastDeleted?: boolean;
+  receipt?: MascotReceipt;
+  submittedCartId?: string;
+  summary?: MascotCartItemSnapshot[];
+  deliveryFee?: number;
+  references?: string[];
+  pending?: "checkout" | "confirm" | "details" | "other";
+  preview?: boolean;
   replyTextHindi: string;       // Clean Devanagari sent to Sarvam TTS
   displayText: string;          // Caption shown in MascotCaptions
   mood: MascotMood;

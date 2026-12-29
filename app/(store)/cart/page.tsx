@@ -20,6 +20,8 @@ import {
   AlertTriangle,
   Loader2,
 } from "lucide-react";
+import { cartBill } from "@/lib/cartBill";
+import { useMascotStore } from "@/lib/mascot-bridge/useMascotStore";
 import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
 import VegBadge from "@/components/menu/VegBadge";
@@ -32,8 +34,13 @@ export default function CartPage() {
   const [loadingFee, setLoadingFee] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [couponCode, setCouponCode] = useState("");
-  const [couponApplied, setCouponApplied] = useState<string | null>(null);
-  const [couponDiscount, setCouponDiscount] = useState(0);
+  const orderType = useMascotStore(s => s.hasGreeted ? s.orderType : null);
+  const localOrder = orderType === "DINE_IN" || orderType === "PICKUP";
+  const [couponItems, setCouponItems] = useState<typeof items>();
+  const [codeApplied, setCouponApplied] = useState<string | null>(null);
+  const [discount, setCouponDiscount] = useState(0);
+  const couponApplied = couponItems === items ? codeApplied : null;
+  const couponDiscount = couponApplied ? discount : 0;
   const [recommendations, setRecommendations] = useState<any[]>([]);
   const [availableCoupons, setAvailableCoupons] = useState<any[]>([]);
   const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
@@ -67,6 +74,7 @@ export default function CartPage() {
       return;
     }
 
+    let active = true;
     const fetchRecs = async () => {
       try {
         const cartCategoryIds = [...new Set(items.map(i => i.categoryId).filter(Boolean))];
@@ -79,23 +87,26 @@ export default function CartPage() {
         const res = await fetch(`/api/menu-items/recommendations?${params.toString()}`);
         if (res.ok) {
           const data = await res.json();
-          setRecommendations(data);
+          if (active) setRecommendations(data);
         }
       } catch (err) {
         console.error("Failed to fetch recommendations:", err);
       }
     };
     fetchRecs();
-  }, [mounted, items.length]);
+    return () => { active = false; };
+  }, [mounted, items]);
 
-  const total = getCartTotal();
+  const total = cartBill(getCartTotal()).subtotal;
 
   useEffect(() => {
-    if (!coordinates) {
+    if (!coordinates || localOrder) {
       setDeliveryResult(null);
+      setLoadingFee(false);
       return;
     }
 
+    let active = true;
     const fetchDeliveryFee = async () => {
       setLoadingFee(true);
       try {
@@ -110,20 +121,21 @@ export default function CartPage() {
         });
         if (res.ok) {
           const data = await res.json();
-          setDeliveryResult(data);
+          if (active) setDeliveryResult(data);
         } else {
-          setDeliveryResult(null);
+          if (active) setDeliveryResult(null);
         }
       } catch (err) {
         console.error("Error fetching delivery fee:", err);
-        setDeliveryResult(null);
+        if (active) setDeliveryResult(null);
       } finally {
-        setLoadingFee(false);
+        if (active) setLoadingFee(false);
       }
     };
 
     fetchDeliveryFee();
-  }, [coordinates, total]);
+    return () => { active = false; };
+  }, [coordinates, total, localOrder]);
 
   if (!mounted) {
     return (
@@ -134,13 +146,12 @@ export default function CartPage() {
   }
 
   const count = getCartCount();
-  const taxRate = 0.05;
   const freeDeliveryGoal = deliveryResult && deliveryResult.freeDeliveryMinOrder > 0
     ? deliveryResult.freeDeliveryMinOrder
     : 499;
-  const deliveryFee = deliveryResult ? deliveryResult.deliveryFee : (total >= freeDeliveryGoal ? 0 : 30);
-  const tax = Math.round(total * taxRate);
-  const grandTotal = total + tax + deliveryFee - couponDiscount;
+  const pendingFee = orderType === "DELIVERY" && (loadingFee || !deliveryResult?.isDeliverable || total < deliveryResult.minOrderAmount);
+  const deliveryFee = localOrder ? 0 : deliveryResult ? deliveryResult.deliveryFee : (total >= freeDeliveryGoal ? 0 : 30);
+  const { tax, grandTotal } = cartBill(total, deliveryFee, couponDiscount);
 
   const handleApplyCoupon = async () => {
     if (!couponCode) return;
@@ -158,6 +169,8 @@ export default function CartPage() {
       const data = await res.json();
       
       if (res.ok && data.valid) {
+        if (items !== useCartStore.getState().items) return;
+        setCouponItems(items);
         setCouponDiscount(data.discount);
         setCouponApplied(data.coupon.code);
         alert(`Coupon applied! You saved ₹${data.discount}`);
@@ -270,6 +283,7 @@ export default function CartPage() {
           <div className="lg:col-span-8 space-y-6">
             
             {/* Free Delivery Bar */}
+            {!localOrder && (
             <div className="bg-white rounded-3xl p-5 border border-warm-200/60 shadow-sm">
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-2">
@@ -290,7 +304,7 @@ export default function CartPage() {
                   className="h-full bg-gradient-to-r from-primary to-accent-orange"
                 />
               </div>
-            </div>
+            </div>)}
 
             {/* Cart Items List */}
             <div className="space-y-4">
@@ -329,7 +343,7 @@ export default function CartPage() {
                           <div className="w-full h-full flex items-center justify-center text-3xl">🍕</div>
                         )}
                         <div className="absolute top-2 left-2">
-                          <VegBadge isVeg={true} size="sm" />
+                          <VegBadge isVeg={item.isVeg ?? true} size="sm" />
                         </div>
                       </div>
 
@@ -360,7 +374,7 @@ export default function CartPage() {
                           <div className="flex flex-col">
                             <span className="text-xs text-warm-400 font-medium">Total Price</span>
                             <span className="text-lg font-extrabold text-warm-900">
-                              ₹{item.totalPrice.toFixed(0)}
+                              ₹{item.totalPrice}
                             </span>
                           </div>
 
@@ -578,6 +592,7 @@ export default function CartPage() {
             </div>
 
             {/* Delivery Location Check */}
+            {!localOrder && (
             <div className="bg-white rounded-[2rem] p-6 shadow-sm border border-warm-200/60 relative overflow-hidden">
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2">
@@ -664,7 +679,7 @@ export default function CartPage() {
                   </motion.button>
                 </div>
               )}
-            </div>
+            </div>)}
 
             {/* Bill Summary */}
             <div id="order-summary-section" className="bg-warm-900 text-white rounded-[2rem] p-8 shadow-xl relative overflow-hidden scroll-mt-32">
@@ -684,7 +699,7 @@ export default function CartPage() {
                 </div>
                 <div className="flex justify-between text-white/60">
                   <span>Delivery Fee</span>
-                  {deliveryFee === 0 ? (
+                  {pendingFee ? "Pending" : deliveryFee === 0 ? (
                     <span className="text-green-400 font-bold">FREE</span>
                   ) : (
                     <span className="text-white">₹{deliveryFee}</span>
@@ -700,15 +715,15 @@ export default function CartPage() {
                 <div className="pt-6 mt-6 border-t border-white/10 flex justify-between items-end">
                   <div>
                     <p className="text-white/40 text-[10px] font-bold uppercase tracking-[0.2em] mb-1">To Pay</p>
-                    <span className="text-3xl font-extrabold tracking-tight">₹{grandTotal}</span>
+                    <span className="text-3xl font-extrabold tracking-tight">{pendingFee ? "Pending delivery" : "₹" + grandTotal}</span>
                   </div>
                   <div className="text-right">
-                    <p className="text-green-400 text-[10px] font-bold uppercase tracking-wider">Saved ₹{couponDiscount + (deliveryFee === 0 ? (deliveryResult?.zone?.deliveryFee ?? 30) : 0)}</p>
+                    <p className="text-green-400 text-[10px] font-bold uppercase tracking-wider">Saved ₹{couponDiscount + (!localOrder && !pendingFee && deliveryFee === 0 ? (deliveryResult?.zone?.deliveryFee ?? 30) : 0)}</p>
                   </div>
                 </div>
               </div>
 
-              {coordinates && deliveryResult && (!deliveryResult.isDeliverable || total < deliveryResult.minOrderAmount) ? (
+              {!localOrder && coordinates && deliveryResult && (!deliveryResult.isDeliverable || total < deliveryResult.minOrderAmount) ? (
                 <button
                   disabled
                   className="w-full mt-8 bg-warm-800 text-warm-500 py-5 rounded-2xl font-extrabold text-base transition-colors flex items-center justify-center gap-3 cursor-not-allowed opacity-50"
@@ -756,7 +771,7 @@ export default function CartPage() {
       <div className="lg:hidden fixed bottom-0 left-0 right-0 p-4 bg-white border-t border-warm-200 z-50 flex items-center justify-between gap-4 shadow-[0_-8px_30px_rgb(0,0,0,0.08)]">
         <div className="flex flex-col">
           <span className="text-[10px] font-bold text-warm-400 uppercase tracking-widest">Grand Total</span>
-          <span className="text-xl font-black text-warm-900">₹{grandTotal}</span>
+          <span className="text-xl font-black text-warm-900">{pendingFee ? "Pending delivery" : "₹" + grandTotal}</span>
         </div>
         <button 
           onClick={() => document.getElementById('order-summary-section')?.scrollIntoView({ behavior: 'smooth' })}

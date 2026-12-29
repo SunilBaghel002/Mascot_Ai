@@ -2,23 +2,19 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
 import { splitTextForPipelinedTTS } from "@/lib/mascot/normalizer";
 import { useAudioLipSync } from "@/lib/mascot-ui/useAudioLipSync";
 import type {
-  MascotChatResponse,
   MascotErrorCode,
-  MascotOrderType,
   MascotQuickChip,
   MascotSttResponse,
 } from "@/types/mascot";
 import {
-  cartItemsToMascotSnapshot,
-  executeMascotToolCalls,
   refreshDeliveryFeeFromLocation,
 } from "./MascotActionBridge";
-import { useMascotStore, type CustomerFormField } from "./useMascotStore";
+import { sendTurn } from "./chatTurn";
+import { useMascotStore, saveSession, RETENTION } from "./useMascotStore";
 
 // Tuned hands-free VAD constants matched verbatim with app/mascot-agent-test/page.tsx
 const VAD_SPEECH_THRESHOLD = 0.045; // Ignores laptop fans, clicks, faint background noise
@@ -32,14 +28,6 @@ const VAD_MAX_UTTERANCE_MS = 18_000;
 const SPEECH_AUDIO_BITRATE = 32_000;
 const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
 const INACTIVITY_TIMEOUT_MS = 90_000;
-
-interface TurnContextOverrides {
-  name?: string;
-  phone?: string;
-  deliveryAddress?: string;
-  hasDeliveryGps?: boolean;
-  orderType?: MascotOrderType;
-}
 
 function pickRecorderMimeType(): string | undefined {
   if (typeof MediaRecorder === "undefined") return undefined;
@@ -198,8 +186,19 @@ export function useMascotSession() {
 
   useEffect(() => {
     mountedRef.current = true;
-    useMascotStore.getState().hydrateSavedName();
+    useMascotStore.getState().hydrateSession();
+    const expire = () => {
+      const state = useMascotStore.getState();
+      if (state.hasGreeted && !state.isBusy && Date.now() - state.updatedAt >= RETENTION) {
+        stopLiveVoice();
+        state.resetSession();
+      }
+    };
+    const expiration = window.setInterval(expire, 30_000);
+    document.addEventListener("visibilitychange", expire);
     return () => {
+      document.removeEventListener("visibilitychange", expire);
+      window.clearInterval(expiration);
       mountedRef.current = false;
       clearInactivityTimer();
       stopLiveVoice("idle");
@@ -211,7 +210,7 @@ export function useMascotSession() {
   useEffect(() => {
     if (!locationAddress) return;
     const state = useMascotStore.getState();
-    if (!state.deliveryAddress) {
+    if (useLocationStore.getState().address === locationAddress && !state.deliveryAddress) {
       state.setDeliveryAddress(locationAddress);
     }
   }, [locationAddress]);
@@ -372,7 +371,7 @@ export function useMascotSession() {
           value: `${c.name.trim()} dikhao`,
         });
       }
-      if (picked.length > 0 && useMascotStore.getState().history.length === 0) {
+      if (picked.length > 0 && useMascotStore.getState().history.length <= 1) {
         useMascotStore.getState().setQuickChips(picked);
       }
     } catch {
@@ -381,186 +380,20 @@ export function useMascotSession() {
   }, []);
 
   const runChatTurn = useCallback(
-    async (transcript: string, overrides?: TurnContextOverrides) => {
+    async (transcript: string, retry = false) => {
       const clean = transcript.trim();
-      if (!clean) return;
-
+      if (!clean || useMascotStore.getState().isBusy) return;
+      useMascotStore.getState().hydrateSession();
       stopTts();
       bumpInactivityTimer();
-
-      const mascot = useMascotStore.getState();
-      const cartItems = useCartStore.getState().items;
-      const locationState = useLocationStore.getState();
-
-      mascot.setError(null, null);
-      mascot.setUserTranscript(clean);
-      mascot.setLastUserTranscript(clean);
       isBusyRef.current = true;
-      mascot.setBusy(true);
-      mascot.setMood("thinking");
-
-      const effectiveOrderType = overrides?.orderType ?? mascot.orderType;
-      const effectiveName = (overrides?.name ?? mascot.customerName).trim();
-      const effectivePhone = (overrides?.phone ?? mascot.customerPhone).trim();
-      const effectiveAddress = (
-        overrides?.deliveryAddress ??
-        mascot.deliveryAddress ??
-        locationState.address ??
-        ""
-      ).trim();
-      const effectiveGps = overrides?.hasDeliveryGps ?? Boolean(locationState.coordinates);
-
       try {
-        const res = await fetch("/api/mascot/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sessionId: mascot.sessionId,
-            transcript: clean,
-            history: mascot.history.slice(-12),
-            cartSnapshot: cartItemsToMascotSnapshot(cartItems),
-            customerContext: {
-              ...(effectiveName ? { savedName: mascot.savedName || effectiveName, name: effectiveName } : {}),
-              ...(effectivePhone ? { phone: effectivePhone } : {}),
-              ...(effectiveAddress ? { deliveryAddress: effectiveAddress } : {}),
-              ...(effectiveOrderType ? { orderType: effectiveOrderType } : {}),
-              hasDeliveryGps: effectiveGps,
-              currentPage: pathname || "/",
-              hasSeenSummary: mascot.hasSeenSummary,
-            },
-          }),
-        });
-
-        const serverState = res.headers.get("x-mascot-state");
-        const serverSeen = res.headers.get("x-mascot-has-seen-summary");
-        const serverPayment = res.headers.get("x-mascot-payment-method");
-        const serverDryRun = res.headers.get("x-mascot-dry-run");
-        const serverToken = res.headers.get("x-mascot-confirmation-token");
-        const wantsCustomerModal =
-          res.headers.get("x-mascot-request-customer-modal") === "true";
-        const requestedFieldsRaw = res.headers.get("x-mascot-customer-fields");
-
-        if (serverState) mascot.setMachineState(serverState);
-        if (serverSeen !== null) mascot.setHasSeenSummary(serverSeen === "true");
-        if (serverPayment) mascot.setPaymentMethod(serverPayment);
-        if (serverDryRun !== null) mascot.setIsDryRun(serverDryRun !== "false");
-        if (serverToken) mascot.setConfirmationToken(serverToken);
-
-        const data = (await res.json()) as Partial<MascotChatResponse> & {
-          message?: string;
-        };
-
-        if (!res.ok) {
-          const code = (data.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
-          // Avoid repeating the exact same English error text in both bubble & banner
-          const bubbleText =
-            code === "GEMINI_RATE_LIMITED"
-              ? "अभी थोड़ी देर रुककर दोबारा बोलें जी — या नीचे बटन दबाएं!"
-              : "अभी थोड़ी दिक्कत आ रही है — नीचे बटन से ऑर्डर पूरा कर सकते हैं।";
-          const bannerText =
-            data.message ||
-            (code === "GEMINI_RATE_LIMITED"
-              ? "Gemini API rate limit hit (429). Wait a few seconds and tap Retry."
-              : code);
-          mascot.setMood("error_offline");
-          mascot.setError(code, bannerText);
-          mascot.setMascotReply(bubbleText);
-          if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
-          return;
-        }
-
-        const replyHindi = data.replyTextHindi ?? data.displayText ?? "";
-        const displayText = data.displayText ?? replyHindi;
-
-        mascot.setMascotReply(displayText);
-        mascot.appendHistory(clean, displayText);
-        if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
-        if (typeof data.needsConfirmation === "boolean") {
-          mascot.setNeedsConfirmation(data.needsConfirmation);
-        }
-
-        if (wantsCustomerModal) {
-          const parsedFields = (requestedFieldsRaw ?? "name,phone")
-            .split(",")
-            .map((f) => f.trim())
-            .filter(
-              (f): f is CustomerFormField =>
-                f === "name" || f === "phone" || f === "address" || f === "gps"
-            );
-          mascot.setShowCustomerForm(
-            true,
-            parsedFields.length > 0 ? parsedFields : ["name", "phone"]
-          );
-        }
-
-        const bridgeResult = await executeMascotToolCalls(data.toolCalls ?? [], {
-          pathname: pathname || "/",
-          navigate: (url) => router.push(url),
-        });
-
-        if (bridgeResult.orderResult) {
-          if (bridgeResult.orderResult.submitted) {
-            mascot.setMood("order_confirmed");
-            if (bridgeResult.orderResult.dryRun && bridgeResult.orderResult.orderNumber) {
-              const msg = `आपका टेस्ट ऑर्डर ${bridgeResult.orderResult.orderNumber} तैयार है (DRY RUN — असली POS में नहीं गया)।`;
-              mascot.setMascotReply(msg);
-              await speakHindi(msg);
-              return;
-            }
-            return;
-          } else if (bridgeResult.orderResult.error) {
-            mascot.setMood("confused");
-            mascot.setError("ORDER_FAILED", bridgeResult.orderResult.error);
-            mascot.setMascotReply("कृपया ऊपर दी गई जानकारी चेक करके दोबारा कोशिश करें।");
-            return;
-          }
-        }
-
-        if (serverState === "ORDER_SUBMITTED") {
-          // Server-side dry-run completion returns X-Mascot-State: ORDER_SUBMITTED with toolCalls: []
-          const matchedOrder = displayText.match(/TEST-\d{6}\d+/i)?.[0] ?? "TEST-ORDER";
-          useCartStore.getState().clearCart();
-          mascot.setDryRunOrderNumber(matchedOrder);
-          mascot.setNeedsConfirmation(false);
-          mascot.setConfirmationToken(null);
-          mascot.setShowCustomerForm(false);
-          mascot.setShowSummaryCard(false);
-          mascot.setMood("order_confirmed");
-          await speakHindi(replyHindi);
-          if (liveVoiceRef.current && mountedRef.current) {
-            useMascotStore.getState().setMood("listening");
-          }
-          return;
-        }
-
-        if (serverState === "FINAL_SUMMARY") {
-          mascot.setShowSummaryCard(true);
-          if (!wantsCustomerModal) {
-            mascot.setShowCustomerForm(false);
-          }
-        }
-
-        mascot.setMood(data.mood ?? "speaking");
-        await speakHindi(replyHindi);
-
-        // Automatically reopen listening indicator when Live Voice mode is active
-        if (liveVoiceRef.current && mountedRef.current) {
-          useMascotStore.getState().setMood("listening");
-        }
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : "Network error while contacting mascot.";
-        mascot.setMood("error_offline");
-        mascot.setError("NETWORK_ERROR", msg);
-        mascot.setMascotReply(
-          "कनेक्शन में दिक्कत आई है — दोबारा बोलें या नीचे मेनू बटन दबाएँ।"
-        );
+        const reply = await sendTurn(clean, { pathname: pathname || "/", navigate: url => router.push(url) }, retry);
+        if (reply && mountedRef.current && useMascotStore.getState().isOpen) await speakHindi(reply);
+        if (liveVoiceRef.current && mountedRef.current) useMascotStore.getState().setMood("listening");
       } finally {
         isBusyRef.current = false;
-        if (mountedRef.current) {
-          useMascotStore.getState().setBusy(false);
-          bumpInactivityTimer();
-        }
+        bumpInactivityTimer();
       }
     },
     [bumpInactivityTimer, pathname, router, speakHindi, stopTts]
@@ -576,6 +409,7 @@ export function useMascotSession() {
             ? "wav"
             : "webm";
 
+      if (isBusyRef.current || useMascotStore.getState().isBusy) return;
       isBusyRef.current = true;
       useMascotStore.getState().setBusy(true);
       useMascotStore.getState().setMood("thinking");
@@ -610,6 +444,7 @@ export function useMascotSession() {
         }
 
         isBusyRef.current = false;
+        useMascotStore.getState().setBusy(false);
         await runChatTurn(sttData.transcript);
       } catch (err) {
         useMascotStore.getState().setMood("error_offline");
@@ -823,10 +658,9 @@ export function useMascotSession() {
 
   const openMascot = useCallback(() => {
     void unlockAudioContext();
+    useMascotStore.getState().hydrateSession();
     const mascot = useMascotStore.getState();
-    mascot.hydrateSavedName();
     mascot.setOpen(true);
-    mascot.setError(null, null);
     void loadDynamicInitialChips();
     bumpInactivityTimer();
 
@@ -837,6 +671,8 @@ export function useMascotSession() {
       mascot.setHasGreeted(true);
       mascot.setMood("greeting");
       mascot.setMascotReply(greeting);
+      useMascotStore.setState({ updatedAt: Date.now(), history: [{ id: crypto.randomUUID(), role: "assistant", text: greeting, time: Date.now() }] });
+      saveSession();
       void speakHindi(greeting);
     }
   }, [bumpInactivityTimer, loadDynamicInitialChips, speakHindi, unlockAudioContext]);
@@ -885,70 +721,28 @@ export function useMascotSession() {
       mascot.setError("VALIDATION_FAILED", "Enter a valid 10-digit number or leave blank for Dine-In.");
       return;
     }
-    if (mascot.orderType === "DELIVERY" && !cleanAddr && !hasGps) {
+    if (mascot.orderType === "DELIVERY" && (!cleanAddr || !hasGps)) {
       mascot.setMood("confused");
-      mascot.setError("VALIDATION_FAILED", "Please detect GPS or enter your delivery address.");
+      mascot.setError("VALIDATION_FAILED", "Please detect GPS and enter your delivery address.");
       return;
     }
 
     if (cleanName) mascot.setCustomerName(cleanName, true);
     mascot.setError(null, null);
 
-    const parts = [
-      cleanName ? `Mera naam ${cleanName} hai` : "",
-      cleanPhone ? `phone number ${cleanPhone}` : "phone skip",
-      mascot.orderType === "DELIVERY" && cleanAddr ? `address ${cleanAddr}` : "",
-    ].filter(Boolean);
-
-    await runChatTurn(parts.join(", "), {
-      orderType: mascot.orderType,
-      name: cleanName || undefined,
-      phone: cleanPhone || undefined,
-      deliveryAddress: cleanAddr || undefined,
-      hasDeliveryGps: hasGps,
-    });
+    await runChatTurn("Order summary dikhao");
   }, [bumpInactivityTimer, runChatTurn, unlockAudioContext]);
 
   const handleConfirmOrder = useCallback(async () => {
     void unlockAudioContext();
-    bumpInactivityTimer();
-    const mascot = useMascotStore.getState();
-    const cleanPhone = mascot.customerPhone.replace(/\D/g, "");
-
-    if (mascot.orderType !== "DINE_IN" && !/^[6-9]\d{9}$/.test(cleanPhone)) {
-      mascot.setShowCustomerForm(
-        true,
-        mascot.orderType === "DELIVERY" ? ["name", "phone", "address", "gps"] : ["name", "phone"]
-      );
-      mascot.setMood("confused");
-      mascot.setMascotReply("कृपया पहले सही 10 अंकों का मोबाइल नंबर डालें जी।");
-      return;
-    }
-
-    if (mascot.orderType === "DELIVERY") {
-      const loc = useLocationStore.getState();
-      if (!loc.coordinates || !(mascot.deliveryAddress || loc.address)?.trim()) {
-        mascot.setShowCustomerForm(true, ["phone", "address", "gps"]);
-        mascot.setMood("confused");
-        mascot.setMascotReply("डिलीवरी के लिए कृपया अपनी लोकेशन डिटेक्ट करें और पता लिखें जी।");
-        return;
-      }
-    }
-
-    await runChatTurn("Haan, confirm hai, order place kar do", {
-      name: mascot.customerName || undefined,
-      phone: cleanPhone || undefined,
-      deliveryAddress: mascot.deliveryAddress || useLocationStore.getState().address || undefined,
-      hasDeliveryGps: Boolean(useLocationStore.getState().coordinates),
-      orderType: mascot.orderType,
-    });
-  }, [bumpInactivityTimer, runChatTurn, unlockAudioContext]);
+    await runChatTurn("Haan, confirm hai, order place kar do");
+  }, [runChatTurn, unlockAudioContext]);
 
   const handleRetryLastTurn = useCallback(() => {
     const last = useMascotStore.getState().lastUserTranscript;
-    if (!last || isBusyRef.current) return;
+    if (!last || useMascotStore.getState().isBusy) return;
     void unlockAudioContext();
-    void runChatTurn(last);
+    void runChatTurn(last, true);
   }, [runChatTurn, unlockAudioContext]);
 
   const handleSelectChip = useCallback(

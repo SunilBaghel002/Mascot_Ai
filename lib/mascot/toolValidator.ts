@@ -1,10 +1,3 @@
-import { randomUUID } from "node:crypto";
-import {
-  consumeConfirmationToken,
-  computeCartHash,
-  generateMockOrderNumber,
-  isMascotDryRun,
-} from "./guards";
 import {
   getAddOnsForVariant,
   type LiveMenuContext,
@@ -194,8 +187,7 @@ export function logMascotTelemetry(entry: {
   console.info(
     "[Mascot Telemetry]",
     JSON.stringify({
-      sessionId: entry.sessionId.slice(0, 12),
-      transcript: maskPhoneForLogs(entry.transcript.slice(0, 180)),
+      transcriptLength: entry.transcript.length,
       toolCalls: safeToolCalls.map((t) => t.name),
       validationErrors: entry.validationErrors,
       latencyMs: entry.latencyMs,
@@ -271,7 +263,7 @@ export function validateAndSanitizeToolCalls(params: {
   request: MascotChatRequest;
 }): ValidationOutcome {
   const { rawToolCalls, menuContext, request } = params;
-  const { cartSnapshot, customerContext, transcript, sessionId } = request;
+  const { cartSnapshot, customerContext, transcript } = request;
 
   const validatedCalls: MascotToolCall[] = [];
   const validationErrors: string[] = [];
@@ -280,15 +272,13 @@ export function validateAndSanitizeToolCalls(params: {
   let moodOverride: MascotMood | undefined;
   let quickChipsOverride: MascotQuickChip[] | undefined;
   let needsConfirmation = false;
-  let dryRunOrderNumber: string | undefined;
+
 
   const itemById = new Map(menuContext.items.map((item) => [item.id, item]));
   const cartById = new Map(cartSnapshot.map((item) => [item.cartItemId, item]));
 
   // Track effective customer state across calls inside the same turn
   let effectiveOrderType: MascotOrderType | undefined = customerContext.orderType;
-  let effectivePhone: string | undefined = customerContext.phone;
-  let effectiveAddress: string | undefined = customerContext.deliveryAddress;
 
   if (detectPromptInjection(transcript)) {
     validationErrors.push("PROMPT_INJECTION_DETECTED");
@@ -658,7 +648,6 @@ export function validateAndSanitizeToolCalls(params: {
           }
           normalizedPhone = phoneResult.normalized;
           phoneIsChanged = normalizedPhone !== customerContext.phone;
-          effectivePhone = normalizedPhone;
         }
 
         const rawOrderType =
@@ -711,9 +700,6 @@ export function validateAndSanitizeToolCalls(params: {
         }
 
         if (parsed.data.orderType) effectiveOrderType = parsed.data.orderType;
-        if (parsed.data.deliveryAddress) {
-          effectiveAddress = parsed.data.deliveryAddress;
-        }
 
         if (Object.keys(parsed.data).length > 0) {
           validatedCalls.push({ name: "setCustomerInfo", args: parsed.data });
@@ -761,117 +747,10 @@ export function validateAndSanitizeToolCalls(params: {
         break;
       }
 
-      case "submitOrderToPOS": {
-        // Gate 1: Non-empty cart
-        if (cartSnapshot.length === 0) {
-          validationErrors.push("SUBMIT_BLOCKED_EMPTY_CART");
-          replyOverrideHindi =
-            "आपका कार्ट खाली है जी — पहले कुछ आइटम चुन लीजिए।";
-          replyOverrideDisplay = replyOverrideHindi;
-          moodOverride = "confused";
-          quickChipsOverride = DEFAULT_BROWSE_CHIPS;
-          break;
-        }
-
-        // Gate 2: Summary MUST have been shown/read back before submitting
-        if (!customerContext.hasSeenSummary) {
-          validationErrors.push("SUBMIT_BLOCKED_SUMMARY_NOT_SEEN");
-          validatedCalls.push({ name: "showOrderSummary", args: {} });
-          validatedCalls.push({
-            name: "requestOrderConfirmation",
-            args: { summaryReadBack: true },
-          });
-          needsConfirmation = true;
-          replyOverrideHindi =
-            "ऑर्डर भेजने से पहले एक बार स्क्रीन पर पूरा बिल और टोटल देख लीजिए जी। क्या सब सही है?";
-          replyOverrideDisplay = replyOverrideHindi;
-          moodOverride = "speaking";
-          quickChipsOverride = CONFIRM_CHIPS;
-          break;
-        }
-
-        // Gate 3: Phone required for PICKUP and DELIVERY (optional for DINE_IN)
-        const orderType: MascotOrderType = effectiveOrderType ?? "DINE_IN";
-        if (orderType !== "DINE_IN") {
-          const validPhone =
-            effectivePhone && INDIAN_MOBILE_REGEX.test(effectivePhone);
-          if (!validPhone) {
-            validationErrors.push("SUBMIT_BLOCKED_MISSING_PHONE");
-            replyOverrideHindi = `${orderType === "PICKUP" ? "Pickup" : "Delivery"} ऑर्डर के लिए कृपया अपना 10 अंकों का मोबाइल नंबर बता दीजिए जी।`;
-            replyOverrideDisplay = replyOverrideHindi;
-            moodOverride = "speaking";
-            break;
-          }
-        }
-
-        // Gate 4: Delivery requires GPS + address
-        if (
-          orderType === "DELIVERY" &&
-          (!customerContext.hasDeliveryGps || !effectiveAddress)
-        ) {
-          validationErrors.push("SUBMIT_BLOCKED_MISSING_DELIVERY_LOCATION");
-          if (!customerContext.hasDeliveryGps) {
-            validatedCalls.push({ name: "requestDeliveryLocation", args: {} });
-          }
-          replyOverrideHindi =
-            "डिलीवरी ऑर्डर के लिए GPS लोकेशन और पूरा पता ज़रूरी है जी। आप 'Detect My Location' दबा सकते हैं या Pickup / Dine In चुन सकते हैं।";
-          replyOverrideDisplay = replyOverrideHindi;
-          moodOverride = "speaking";
-          quickChipsOverride = DELIVERY_GPS_CHIPS;
-          break;
-        }
-
-        // Gate 5: Explicit confirmation intent in user transcript
-        if (!hasExplicitConfirmIntent(transcript)) {
-          validationErrors.push("SUBMIT_BLOCKED_NO_EXPLICIT_CONFIRM");
-          validatedCalls.push({
-            name: "requestOrderConfirmation",
-            args: { summaryReadBack: true },
-          });
-          needsConfirmation = true;
-          replyOverrideHindi =
-            "कृपया साफ़ कन्फ़र्म कीजिए जी — क्या मैं आपका ऑर्डर किचन में भेज दूँ?";
-          replyOverrideDisplay = replyOverrideHindi;
-          moodOverride = "speaking";
-          quickChipsOverride = CONFIRM_CHIPS;
-          break;
-        }
-
-        // Gate 6: Idempotency / double-confirm guard
-        const rawKey =
-          typeof args.idempotencyKey === "string" && args.idempotencyKey.length >= 8
-            ? args.idempotencyKey
-            : randomUUID();
-        const cartHash = computeCartHash(cartSnapshot);
-        const tokenResult = consumeConfirmationToken(rawKey, cartHash, sessionId);
-        if (!tokenResult.accepted) {
-          validationErrors.push(`SUBMIT_BLOCKED_${tokenResult.reason}`);
-          replyOverrideHindi =
-            "आपका ऑर्डर पहले ही कन्फ़र्म हो चुका है जी, दोबारा भेजने की ज़रूरत नहीं है।";
-          replyOverrideDisplay = replyOverrideHindi;
-          moodOverride = "order_confirmed";
-          break;
-        }
-
-        // Dry-run safety: never hit production POS during dev/testing
-        if (isMascotDryRun()) {
-          dryRunOrderNumber = generateMockOrderNumber();
-          replyOverrideHindi = `धन्यवाद जी! यह टेस्ट ऑर्डर है — आपका मॉक ऑर्डर नंबर ${dryRunOrderNumber} है। असली POS में नहीं भेजा गया।`;
-          replyOverrideDisplay = `[DRY RUN] Order ${dryRunOrderNumber} — NOT sent to real POS.`;
-          moodOverride = "order_confirmed";
-          break;
-        }
-
-        validatedCalls.push({
-          name: "submitOrderToPOS",
-          args: {
-            userConfirmed: true,
-            idempotencyKey: rawKey,
-          },
-        });
-        moodOverride = "order_confirmed";
+      case "submitOrderToPOS":
+        validationErrors.push("MODEL_SUBMISSION_BLOCKED");
+        replyOverrideHindi = replyOverrideDisplay = "Please review your cart.";
         break;
-      }
 
       default: {
         validationErrors.push(`UNKNOWN_TOOL:${raw.name}`);
@@ -887,7 +766,6 @@ export function validateAndSanitizeToolCalls(params: {
     replyOverrideDisplay,
     moodOverride,
     needsConfirmation,
-    dryRunOrderNumber,
     quickChipsOverride,
   };
 }

@@ -143,6 +143,7 @@ export type MenuContextDiscountInfo = {
 };
 
 export type MenuContextItem = {
+  imageUrl?: string | null;
   id: string;
   categoryId: string;
   categorySlug: string;
@@ -406,6 +407,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
         id: true,
         categoryId: true,
         name: true,
+        imageUrl: true,
         basePrice: true,
         itemType: true,
         isBestSeller: true,
@@ -631,6 +633,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
     const requiresCustomization = variants.length > 1 || addOns.length > 0;
 
     transformedItems.push({
+      imageUrl: item.imageUrl,
       id: item.id,
       categoryId: item.categoryId,
       categorySlug: item.category.slug,

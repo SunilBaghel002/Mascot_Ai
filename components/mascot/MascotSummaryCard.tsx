@@ -1,5 +1,6 @@
 "use client";
 
+import { cartBill } from "@/lib/cartBill";
 import { CheckCircle2, ShoppingBag, Trash2 } from "lucide-react";
 import type { MascotCartItemSnapshot, MascotOrderType } from "@/types/mascot";
 
@@ -25,9 +26,8 @@ export default function MascotSummaryCard({
   confirmDisabled = false,
 }: MascotSummaryCardProps) {
   const subtotal = items.reduce((sum, i) => sum + i.totalPrice, 0);
-  const tax = Math.round(subtotal * 0.05);
   const effectiveDelivery = orderType === "DELIVERY" ? deliveryFee : 0;
-  const grandTotal = subtotal + tax + effectiveDelivery;
+  const { tax, grandTotal } = cartBill(subtotal, effectiveDelivery);
 
   if (items.length === 0) {
     return (
@@ -83,6 +83,7 @@ export default function MascotSummaryCard({
                 <button
                   type="button"
                   aria-label={`Remove ${item.name}`}
+                  disabled={confirmDisabled || isSubmitting}
                   onClick={() => onRemoveItem(item.cartItemId)}
                   className="p-1 rounded-lg hover:bg-white/10 text-warm-400 hover:text-white cursor-pointer"
                 >

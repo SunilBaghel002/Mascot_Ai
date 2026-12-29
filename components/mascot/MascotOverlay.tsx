@@ -1,7 +1,8 @@
 "use client";
 
 import { motion, AnimatePresence } from "framer-motion";
-import { X, ChevronDown, ChevronUp } from "lucide-react";
+import type { Message } from "@/lib/mascot-bridge/useMascotStore";
+import { RotateCcw, X, ChevronDown, ChevronUp } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import type { MascotMood, MascotQuickChip } from "@/types/mascot";
 import { MASCOT_MOOD_MAP } from "@/lib/mascot-ui/moodMeta";
@@ -11,6 +12,8 @@ import MascotQuickChips from "./MascotQuickChips";
 import MascotMicControls from "./MascotMicControls";
 
 interface MascotOverlayProps {
+  history?: Message[];
+  onReset?: () => void;
   isOpen: boolean;
   onClose: () => void;
   mood: MascotMood;
@@ -33,6 +36,8 @@ interface MascotOverlayProps {
 }
 
 export default function MascotOverlay({
+  history,
+  onReset,
   isOpen,
   onClose,
   mood,
@@ -104,6 +109,10 @@ export default function MascotOverlay({
                   <ChevronUp className="w-4 h-4" />
                 )}
               </button>
+              {onReset && <button type="button" aria-label="New conversation" disabled={isBusy} onClick={onReset}
+                className="w-8 h-8 rounded-full bg-warm-100 text-warm-600 flex items-center justify-center cursor-pointer">
+                <RotateCcw className="w-4 h-4" />
+              </button>}
               <button
                 type="button"
                 aria-label="Close mascot assistant"
@@ -126,6 +135,8 @@ export default function MascotOverlay({
             />
 
             <MascotCaptions
+              history={history}
+              isBusy={isBusy}
               userTranscript={userTranscript}
               mascotReply={mascotReply}
             />

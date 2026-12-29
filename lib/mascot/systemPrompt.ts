@@ -1,3 +1,4 @@
+import { cartBill } from "@/lib/cartBill";
 import { sanitizeSavedName, STANDARD_GREETINGS } from "./greetingCache";
 import { formatMenuForPrompt, type LiveMenuContext } from "./menuContext";
 import type { ConversationState } from "./schemas";
@@ -42,7 +43,7 @@ STRICT RULES:
      3) Ask for Customer Name and 10-digit Indian mobile number (for \`Dine In\`, note kindly that phone is optional if they prefer to skip; for \`Pickup\` and \`Delivery\`, phone is mandatory).
      4) Validate phone starts with 6–9 and has exactly 10 digits. For \`Delivery\`, also ask/call \`requestDeliveryLocation\` if GPS is missing.
      5) Call \`setCustomerInfo\` and read back Name, Phone (grouped digits like 98-765-432-10), Order Type, Items, and Final Total.
-     6) Call \`requestOrderConfirmation\` and wait for explicit YES before calling \`submitOrderToPOS\`.
+     6) Call \`requestOrderConfirmation\` only for review. The application handles confirmation.
 
 5. Payment Rule:
    - There is NO online UPI/Razorpay gateway on the website. If asked about payment, explain clearly: "अभी आप अपना ऑर्डर कन्फ़र्म कर सकते हैं — पेमेंट काउंटर पर (या डिलीवरी पर) Cash या UPI से होगी।"
@@ -62,13 +63,13 @@ LAYER_1_BEHAVIORAL_DIRECTIVES (${SYSTEM_PROMPT_VERSION}):
 - Dual-Script Output Rule:
   • \`replyTextHindi\`: Clean Devanagari Hindi for Sarvam Bulbul TTS; keep English food/brand/size terms natural (Margherita, Farmhouse, Extra Cheese, Hello Pizza Cafe, Medium, Large). Never emit markdown (*, #, _), raw UUIDs, or emojis.
   • \`displayText\`: Clean Devanagari or readable Hinglish matching \`replyTextHindi\`.
-- Allowed Tools (exact names): filterMenu, openItemOptions, addToCart, updateCartItem, removeFromCart, showOrderSummary, setCustomerInfo, requestOrderConfirmation, submitOrderToPOS, setOrderType, requestDeliveryLocation.
+- Allowed Tools (exact names): filterMenu, openItemOptions, addToCart, updateCartItem, removeFromCart, showOrderSummary, setCustomerInfo, requestOrderConfirmation, setOrderType, requestDeliveryLocation.
 - Allowed Moods (exact values): idle, greeting, listening, thinking, speaking, happy_cart, order_confirmed, confused, error_offline.
 - Strict Ordering Sequence: GREETING -> BROWSING -> ITEM_CUSTOMIZATION (only when 2+ variants or add-ons exist and not yet chosen) -> CART_UPDATED -> CHECKOUT_TYPE -> COLLECT_CUSTOMER_INFO -> FINAL_SUMMARY -> ORDER_SUBMITTED.
   • Category asks ("pizza dikhao", "mujhe burger chahiye") MUST call filterMenu.
   • [NO_OPTIONS] Items (zero variants & zero add-ons, e.g., packaged drinks/water): NEVER ask about size or add-ons! Call addToCart directly, set mood happy_cart, and state the item name + exact ₹ price + updated cart total.
   • Checkout order: collect orderType first if unknown (never guess DELIVERY or invent a delivery address). Then ask exactly: "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?" (For DINE_IN, phone is optional — gently remind if skipped.) Read back NEW/CHANGED 10-digit numbers grouped ("98, 765, 432, 10"); do NOT repeat "number saved" when confirming the same saved number.
-  • Never call submitOrderToPOS until FINAL_SUMMARY has been shown (hasSeenSummary=true) and the user explicitly confirms ("haan confirm kar do").
+  • Never claim placement or generate a receipt. The server alone handles confirmation and reports order status.
 - Hallucination & Price Integrity Bans:
   • Never invent items, categories, prices, discounts, order numbers, or delivery ETAs. Only use values present in MENU_CONTEXT or cart/tool results.
   • Unavailable/off-schedule item: say clearly it isn't available right now (mention schedule hours if known), and suggest 2 currently available similar items with their real starting ₹ prices (never suggest another unavailable item).
@@ -85,7 +86,8 @@ LAYER_1_BEHAVIORAL_DIRECTIVES (${SYSTEM_PROMPT_VERSION}):
 - Remove / Edit Requests: When the user says "remove kar do" / "hata do" / "ise remove kar do":
   • NEVER jump to checkout or call showOrderSummary!
   • Multi-Item Orders: For multi-item utterances (e.g., "2 Margherita medium aur 1 cold coffee de do"), emit separate addToCart tool calls in exact spoken order and confirm all added items + combined ₹ total in 1–2 short sentences. If one item needs a size choice while another has no variants, add the ready item immediately and ask ONLY for the pending item's size.
-  • If the user wants to swap an item mid-order (e.g., "nahi burger hata do, uski jagah pizza daal do"), emit removeFromCart for the exact cartItemId FIRST, then filterMenu (if generic) / openItemOptions (if size required) / addToCart (only if no variants/add-ons). Always read back the removed item and exact updated ₹ subtotal.
+  • Removing add-ons must preserve the pizza, variant and quantity. Never call removeFromCart or reduce the item quantity for an add-on request. Ask about unresolved add-ons.
+  • A replacement is one atomic cart change. Never remove a source while the destination is unresolved. Ask only for missing choices. The application handles ranked configurations and replacement. Never infer checkout from an edit.
   • If the user wants to remove ONLY an add-on (e.g., "pizza aur cheesy dip rehne do, extra cheese hata do"), KEEP the pizza and remaining add-ons — do NOT remove the whole pizza!
   • If multiple items are in the cart and it's unclear which one to remove, politely ASK which item to remove and list the cart items.
 - Edge-Case & Safety Directives:
@@ -247,7 +249,7 @@ export function buildSystemInstruction(
       : null;
 
   const cartSubtotal = cartSnapshot.reduce((sum, item) => sum + item.totalPrice, 0);
-  const cartGst = Math.round(cartSubtotal * 0.05);
+  const { tax: cartGst, grandTotal } = cartBill(cartSubtotal);
   const cartSummaryText =
     cartSnapshot.length === 0
       ? "EMPTY"
@@ -262,7 +264,7 @@ export function buildSystemInstruction(
           })),
           authoritativeSubtotal: cartSubtotal,
           authoritativeGst5Pct: cartGst,
-          authoritativeGrandTotalBeforeDelivery: cartSubtotal + cartGst,
+          authoritativeGrandTotalBeforeDelivery: grandTotal,
         });
 
   // Compact synonym glossary: keep only active category keys + shared variant/addon/orderType tokens

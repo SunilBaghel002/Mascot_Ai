@@ -194,26 +194,19 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       required: ["summaryReadBack"],
     },
   },
+  // Retain the legacy wire contract for older consumers and recorded evals.
   {
     name: "submitOrderToPOS",
-    description:
-      "Submits the confirmed order to FlashBill POS. ONLY call AFTER summary is shown and customer explicitly says YES.",
+    description: "Reserved for server checkout. Unavailable to the model.",
     parameters: {
       type: Type.OBJECT,
-      properties: {
-        userConfirmed: {
-          type: Type.BOOLEAN,
-          description: "Must be true only after explicit user confirmation.",
-        },
-        idempotencyKey: {
-          type: Type.STRING,
-          description: "Unique confirmation token (min 8 chars) to prevent duplicate orders.",
-        },
-      },
+      properties: { userConfirmed: { type: Type.BOOLEAN }, idempotencyKey: { type: Type.STRING } },
       required: ["userConfirmed", "idempotencyKey"],
     },
   },
 ];
+
+export const MODEL_TOOLS = MASCOT_FUNCTION_DECLARATIONS.filter(tool => tool.name !== "submitOrderToPOS");
 
 export class GeminiChatError extends Error {
   readonly errorCode: MascotErrorCode;
@@ -295,7 +288,7 @@ async function callGeminiFlash(params: {
       systemInstruction: params.systemInstruction,
       temperature: 0.45,
       maxOutputTokens: 280,
-      tools: [{ functionDeclarations: MASCOT_FUNCTION_DECLARATIONS }],
+      tools: [{ functionDeclarations: MODEL_TOOLS }],
       abortSignal: params.signal,
     },
   });
@@ -381,6 +374,14 @@ export async function runMascotChatTurn(params: {
     }
   );
   const contents = buildGeminiContents(request);
+  const memory = request.journey;
+  if (memory) {
+    const items = memory.references.map(id => menuContext.items.find(i => i.id === id)?.name).filter(Boolean);
+    // Keep remembered user input in the user role, never in system instructions.
+    contents[contents.length - 1].parts?.unshift({ text: JSON.stringify({
+      referencedMenuItems: items, pending: memory.pending, customerPreferences: memory.preferences,
+    }) });
+  }
 
   const controller = new AbortController();
   let timedOut = false;

@@ -197,9 +197,7 @@ export function getGuardStoreSizes(): {
 
 export function checkAndRecordSessionTurn(sessionId: string): SessionGuardResult {
   const now = Date.now();
-  if (sessionStore.size > 500) {
-    pruneSessions(now);
-  }
+  pruneSessions(now);
 
   const existing = sessionStore.get(sessionId);
   if (!existing) {

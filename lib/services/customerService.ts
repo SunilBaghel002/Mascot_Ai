@@ -44,9 +44,8 @@ export class CustomerService {
         }
       });
       
-      console.log(`[CustomerService] Recalculated stats for customer ${customerId}: orders=${totalOrders}, spent=₹${totalSpent}, group=${group}`);
     } catch (error) {
-      console.error(`[CustomerService] Error recalculating stats for customer ${customerId}:`, error);
+      console.error("[CustomerService] Could not recalculate order statistics", error instanceof Error ? error.name : "unknown");
     }
   }
 

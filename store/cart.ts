@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { persist, createJSONStorage } from 'zustand/middleware';
 
 export interface CartItem {
   id: string; // Unique ID for the cart line item (e.g. uuid)
@@ -9,6 +9,7 @@ export interface CartItem {
   quantity: number;
   imageUrl?: string;
   categoryId?: string;
+  isVeg?: boolean;
   variant?: {
     id: string;
     name: string;
@@ -24,7 +25,10 @@ export interface CartItem {
 }
 
 interface CartStore {
+  cartId: string;
   items: CartItem[];
+  lastEditId?: string;
+  commitEdit: (turnId: string, expected: CartItem[], items: CartItem[]) => boolean;
   addItem: (item: CartItem) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
@@ -36,7 +40,16 @@ interface CartStore {
 export const useCartStore = create<CartStore>()(
   persist(
     (set, get) => ({
+      cartId: "",
       items: [],
+      // One persisted update for the whole priced projection, including its replay marker.
+      commitEdit: (turnId, expected, items) => {
+        const current = get();
+        if (current.lastEditId === turnId || current.items !== expected ||
+            new Set(items.map(item => item.id)).size !== items.length) return false;
+        set({ items, lastEditId: turnId, cartId: expected.length ? current.cartId : crypto.randomUUID() });
+        return get().items === items;
+      },
       addItem: (item) => {
         set((state) => {
           // Check if identical item (same variant & addons) exists
@@ -49,6 +62,7 @@ export const useCartStore = create<CartStore>()(
 
           if (existingItemIndex > -1) {
             const newItems = [...state.items];
+            newItems[existingItemIndex] = { ...newItems[existingItemIndex] };
             newItems[existingItemIndex].quantity += item.quantity;
             const unitPrice = item.variant?.price && item.variant.price > 0 
               ? item.variant.price 
@@ -57,7 +71,7 @@ export const useCartStore = create<CartStore>()(
             newItems[existingItemIndex].totalPrice = (unitPrice + addonsPrice) * newItems[existingItemIndex].quantity;
             return { items: newItems };
           }
-          return { items: [...state.items, item] };
+          return { cartId: state.items.length ? state.cartId : crypto.randomUUID(), items: [...state.items, item] };
         });
       },
       removeItem: (id) =>
@@ -90,6 +104,7 @@ export const useCartStore = create<CartStore>()(
     }),
     {
       name: 'hello-pizza-cart',
+      storage: createJSONStorage(() => sessionStorage),
     }
   )
 );

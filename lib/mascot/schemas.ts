@@ -1,3 +1,4 @@
+import { cartPlanSchema, cartEditSchema, focusSchema, lastDeletedSchema } from "./cartPlanSchema";
 import { z } from "zod";
 import type {
   MascotCartItemSnapshot,
@@ -162,6 +163,22 @@ export const MascotToolCallSchema = z.discriminatedUnion("name", [
 export const MascotChatRequestSchema = z.object({
   sessionId: z.string().min(1).max(128),
   transcript: z.string().max(1000),
+  journey: z.object({
+    cartId: z.uuid(),
+    turnId: z.uuid().optional(),
+    plan: cartPlanSchema.optional(),
+    focus: focusSchema.optional(),
+    lastDeleted: lastDeletedSchema.optional(),
+    pending: z.enum(["checkout", "confirm", "details", "other"]),
+    quote: z.string().max(100).optional(),
+    changed: z.boolean(),
+    fee: z.number().nonnegative(),
+    coordinates: z.object({ lat: z.number(), lng: z.number() }).optional(),
+    references: z.array(z.string().max(128)).max(8),
+    lastCartId: z.uuid().optional(),
+    activeItemId: z.string().max(128).optional(),
+    preferences: z.array(z.string().max(120)).max(3),
+  }).optional(),
   history: z.array(MascotHistoryTurnSchema).max(12),
   cartSnapshot: z.array(MascotCartItemSnapshotSchema),
   customerContext: z.object({
@@ -177,6 +194,8 @@ export const MascotChatRequestSchema = z.object({
 });
 
 export const MascotChatResponseSchema = z.object({
+  plan: cartPlanSchema.optional(),
+  edit: cartEditSchema.optional(),
   replyTextHindi: z.string().max(1000),
   displayText: z.string().max(1000),
   mood: MascotMoodSchema,
