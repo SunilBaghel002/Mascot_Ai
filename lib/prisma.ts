@@ -89,7 +89,8 @@ const getPrismaClient = () => {
     }
   }
 
-  const adapter = new PrismaPg(pool)
+  const dbSchema = process.env.DATABASE_SCHEMA?.trim() || 'public';
+  const adapter = new PrismaPg(pool, { schema: dbSchema })
   const baseClient = new PrismaClient({ adapter })
   const client = getExtendedClient(baseClient)
 

@@ -80,7 +80,12 @@ export default function MascotStage({
           mood={mood}
           mouthOpen={mouthOpen}
           isMicActive={isMicActive}
-          onLoad={() => setRiveReady(true)}
+          onLoad={() => {
+            // Wait two animation frames so Rive paints its first real frame before revealing canvas
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => setRiveReady(true));
+            });
+          }}
           onLoadError={() => setRiveFailed(true)}
           className={`absolute inset-0 z-20 transition-opacity duration-200 ${
             riveReady ? "opacity-100" : "opacity-0 pointer-events-none"

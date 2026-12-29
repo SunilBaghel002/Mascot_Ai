@@ -11,7 +11,7 @@ import {
   validateAndSanitizeToolCalls,
   type RawLlmToolCall,
 } from "./toolValidator";
-import type { LiveMenuContext } from "./menuContext";
+import { rehydrateToolCallAliases, type LiveMenuContext } from "./menuContext";
 import type {
   MascotChatRequest,
   MascotChatResponse,
@@ -31,7 +31,7 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       properties: {
         categorySlug: {
           type: Type.STRING,
-          description: "Exact category slug from MENU_CONTEXT (e.g. pizza, burgers, beverages, sides).",
+          description: "Exact category ID from MENU_CONTEXT CATS (e.g. c1, c2).",
         },
         categoryName: {
           type: Type.STRING,
@@ -61,7 +61,7 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       properties: {
         menuItemId: {
           type: Type.STRING,
-          description: "Exact item ID from MENU_CONTEXT.",
+          description: "Exact item ID from MENU_CONTEXT (e.g. i1, i2).",
         },
         itemName: {
           type: Type.STRING,
@@ -78,11 +78,11 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        menuItemId: { type: Type.STRING, description: "Exact item ID from MENU_CONTEXT." },
+        menuItemId: { type: Type.STRING, description: "Exact item ID from MENU_CONTEXT (e.g. i1)." },
         itemName: { type: Type.STRING, description: "Exact item name from MENU_CONTEXT." },
         variantId: {
           type: Type.STRING,
-          description: "Exact variant ID from MENU_CONTEXT (required when item has variants).",
+          description: "Exact variant ID from MENU_CONTEXT (e.g. v1; required when item has sizes).",
         },
         variantName: { type: Type.STRING, description: "Exact variant name." },
         addOns: {
@@ -91,7 +91,7 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
           items: {
             type: Type.OBJECT,
             properties: {
-              id: { type: Type.STRING, description: "Exact add-on ID from MENU_CONTEXT." },
+              id: { type: Type.STRING, description: "Exact add-on ID from MENU_CONTEXT ADDONS (e.g. a1)." },
               name: { type: Type.STRING, description: "Add-on name." },
               quantity: { type: Type.INTEGER, description: "Quantity (default 1)." },
             },
@@ -423,8 +423,13 @@ export async function runMascotChatTurn(params: {
     clearTimeout(timer);
   }
 
+  const rehydratedToolCalls = rehydrateToolCallAliases(
+    llmResult.toolCalls,
+    menuContext
+  ) as RawLlmToolCall[];
+
   const validation = validateAndSanitizeToolCalls({
-    rawToolCalls: llmResult.toolCalls,
+    rawToolCalls: rehydratedToolCalls,
     menuContext,
     request,
   });

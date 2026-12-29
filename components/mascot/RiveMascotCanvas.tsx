@@ -50,26 +50,38 @@ export default function RiveMascotCanvas({
   const celebrateInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "celebrate");
 
   useEffect(() => {
-    if (moodInput) {
-      moodInput.value = MASCOT_MOOD_INDEX[mood];
-    }
-    if (mood === "greeting" && waveInput) {
-      waveInput.fire();
-    }
-    if (mood === "happy_cart" && celebrateInput) {
-      celebrateInput.fire();
+    try {
+      if (moodInput) {
+        moodInput.value = MASCOT_MOOD_INDEX[mood];
+      }
+      if (mood === "greeting" && waveInput) {
+        waveInput.fire();
+      }
+      if (mood === "happy_cart" && celebrateInput) {
+        celebrateInput.fire();
+      }
+    } catch {
+      // Ignore disposed WASM input handle during HMR / unmount
     }
   }, [mood, moodInput, waveInput, celebrateInput]);
 
   useEffect(() => {
-    if (mouthInput) {
-      mouthInput.value = Math.max(0, Math.min(100, mouthOpen));
+    try {
+      if (mouthInput) {
+        mouthInput.value = Math.max(0, Math.min(100, mouthOpen));
+      }
+    } catch {
+      // Ignore disposed WASM input handle during HMR / unmount
     }
   }, [mouthOpen, mouthInput]);
 
   useEffect(() => {
-    if (micInput) {
-      micInput.value = isMicActive;
+    try {
+      if (micInput) {
+        micInput.value = isMicActive;
+      }
+    } catch {
+      // Ignore disposed WASM input handle during HMR / unmount
     }
   }, [isMicActive, micInput]);
 

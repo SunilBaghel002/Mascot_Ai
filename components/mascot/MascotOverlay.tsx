@@ -17,6 +17,8 @@ interface MascotOverlayProps {
   mouthOpen: number;
   isMicActive: boolean;
   isRecording: boolean;
+  isUserSpeaking?: boolean;
+  isSpeaking?: boolean;
   isBusy?: boolean;
   isMuted?: boolean;
   userTranscript?: string;
@@ -37,6 +39,8 @@ export default function MascotOverlay({
   mouthOpen,
   isMicActive,
   isRecording,
+  isUserSpeaking = false,
+  isSpeaking = false,
   isBusy = false,
   isMuted = false,
   userTranscript,
@@ -138,6 +142,8 @@ export default function MascotOverlay({
             />
             <MascotMicControls
               isRecording={isRecording}
+              isUserSpeaking={isUserSpeaking}
+              isSpeaking={isSpeaking}
               isBusy={isBusy}
               isMuted={isMuted}
               onToggleRecord={onToggleRecord}

@@ -270,7 +270,7 @@ export function tryDeterministicFastPath(params: {
     const hasGps = Boolean(customerContext.hasDeliveryGps && customerContext.deliveryAddress);
 
     if (ot.orderType === "DINE_IN") {
-      const reply = "जी, Dine-In सेट है! क्या आपका नाम बता सकते हैं?";
+      const reply = "जी, Dine-In सेट है! क्या आपका नाम बता सकते हैं (फ़ोन नंबर optional है)?";
       return finalize(
         "order_type",
         {
@@ -279,8 +279,8 @@ export function tryDeterministicFastPath(params: {
           mood: "speaking",
           toolCalls,
           quickChips: [
-            { id: "fp-pay-cash", label: "Cash", value: "Cash se pay karunga" },
-            { id: "fp-pay-upi", label: "UPI", value: "UPI se pay karunga" },
+            { id: "fp-sum", label: "📋 Order Summary", value: "Order summary dikhao" },
+            { id: "fp-more", label: "➕ Aur Item Add Karo", value: "Menu dikhao" },
           ],
           needsConfirmation: false,
         },
@@ -292,7 +292,7 @@ export function tryDeterministicFastPath(params: {
 
     if (ot.orderType === "PICKUP") {
       const reply = hasPhone
-        ? "जी, Self Pickup सेट है! काउंटर पर आप Cash देंगे या UPI?"
+        ? "जी, Self Pickup सेट है! क्या ऑर्डर समरी दिखा दूँ? (पेमेंट काउंटर पर Cash या UPI से होगी।)"
         : "जी, Self Pickup सेट है! कृपया बॉक्स में अपना नंबर डालिए।";
       return finalize(
         "order_type",
@@ -303,8 +303,8 @@ export function tryDeterministicFastPath(params: {
           toolCalls,
           quickChips: hasPhone
             ? [
-                { id: "fp-pay-cash", label: "Cash (Counter)", value: "Cash se pay karunga" },
-                { id: "fp-pay-upi", label: "UPI (Counter)", value: "UPI se pay karunga" },
+                { id: "fp-sum", label: "📋 Order Summary", value: "Order summary dikhao" },
+                { id: "fp-more", label: "➕ Aur Item Add Karo", value: "Menu dikhao" },
               ]
             : [{ id: "fp-di", label: "Dine-In", value: "Dine-In kar do" }],
           needsConfirmation: false,
@@ -322,7 +322,7 @@ export function tryDeterministicFastPath(params: {
     }
     const reply =
       hasPhone && !needsGps
-        ? "जी, Home Delivery सेट है! डिलीवरी पर Cash on Delivery देंगे या UPI?"
+        ? "जी, Home Delivery सेट है! क्या ऑर्डर समरी दिखा दूँ? (पेमेंट डिलीवरी पर Cash या UPI से होगी।)"
         : "जी, Home Delivery सेट है! कृपया अपना नंबर और लोकेशन डालिए।";
     return finalize(
       "order_type",
