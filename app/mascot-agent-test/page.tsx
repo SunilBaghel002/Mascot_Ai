@@ -512,8 +512,8 @@ export default function MascotAgentTestPage() {
             });
             if (feeRes.ok) {
               const feeData = await feeRes.json();
-              if (typeof feeData.distanceKm === "number" && typeof feeData.fee === "number") {
-                feeNote = ` · ${feeData.distanceKm.toFixed(1)} km · ₹${feeData.fee} delivery fee`;
+              if (typeof feeData.distanceKm === "number" && typeof feeData.deliveryFee === "number") {
+                feeNote = ` · ${feeData.distanceKm.toFixed(1)} km · ₹${feeData.deliveryFee} delivery fee`;
                 setDeliveryFeeInfo(feeNote);
               }
             }

@@ -6,6 +6,8 @@ import { motion } from "framer-motion";
 
 interface MascotMicControlsProps {
   isRecording: boolean;
+  isUserSpeaking?: boolean;
+  isSpeaking?: boolean;
   isBusy?: boolean;
   isMuted?: boolean;
   onToggleRecord: () => void;
@@ -15,6 +17,8 @@ interface MascotMicControlsProps {
 
 export default function MascotMicControls({
   isRecording,
+  isUserSpeaking = false,
+  isSpeaking = false,
   isBusy = false,
   isMuted = false,
   onToggleRecord,
@@ -75,25 +79,44 @@ export default function MascotMicControls({
 
         <motion.button
           type="button"
-          disabled={isBusy}
+          disabled={isBusy && !isRecording}
           onClick={onToggleRecord}
-          aria-label={isRecording ? "Stop recording" : "Tap to speak in Hindi"}
+          aria-label={isRecording ? "End live voice mode" : "Start live voice conversation in Hindi"}
           whileTap={{ scale: 0.94 }}
           className={`relative flex-1 h-[52px] rounded-2xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer disabled:opacity-50 ${
             isRecording
-              ? "bg-warm-900 text-white ring-4 ring-primary/30"
+              ? isUserSpeaking
+                ? "bg-primary text-white ring-4 ring-primary/35"
+                : "bg-warm-900 text-white ring-4 ring-success/35"
               : "bg-primary text-white hover:bg-[#cc1530]"
           }`}
         >
           {isRecording ? (
             <>
-              <Square className="w-4 h-4 fill-white" />
-              <span>Stop • भेजें</span>
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  isUserSpeaking
+                    ? "bg-white animate-ping"
+                    : isSpeaking || isBusy
+                      ? "bg-warning animate-pulse"
+                      : "bg-success animate-pulse"
+                }`}
+              />
+              <span>
+                {isUserSpeaking
+                  ? "Listening… pause to send"
+                  : isSpeaking
+                    ? "Speaking… tap to end"
+                    : isBusy
+                      ? "Thinking… tap to end"
+                      : "Live Voice ON • बोलिए"}
+              </span>
+              <Square className="w-3.5 h-3.5 fill-white/80 ml-0.5 shrink-0" />
             </>
           ) : (
             <>
               <Mic className="w-4 h-4" />
-              <span>{isBusy ? "सुन / सोच रहा हूँ..." : "Tap to Speak • बोलिए"}</span>
+              <span>{isBusy ? "सुन / सोच रहा हूँ..." : "Start Live Voice • बोलिए"}</span>
             </>
           )}
         </motion.button>

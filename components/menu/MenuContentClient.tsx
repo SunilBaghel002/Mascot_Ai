@@ -6,32 +6,71 @@ import { Search, SlidersHorizontal, X } from "lucide-react";
 import CategoryTabs from "@/components/menu/CategoryTabs";
 import MenuItemCard, { type MenuItemData } from "@/components/menu/MenuItemCard";
 import ItemCustomizationModal from "@/components/menu/ItemCustomizationModal";
-import { useSearchParams } from "next/navigation";
+import { useSearchParams, useRouter } from "next/navigation";
 import { isScheduleActive } from "@/lib/utils/timeHelper";
+import { MASCOT_OPEN_ITEM_EVENT } from "@/lib/mascot-bridge/MascotActionBridge";
 
 interface MenuContentClientProps {
   initialCategories: any[];
   initialMenuItems: any[];
   initialDiscounts?: any[];
 }
+
+function normalizeFilterToken(value: string): string {
+  return value.toLowerCase().trim().replace(/[\s_]+/g, "-");
+}
+
+function matchesCategoryParam(cat: any, categoryParam: string): boolean {
+  if (!categoryParam) return true;
+  const target = normalizeFilterToken(categoryParam);
+  const slug = normalizeFilterToken(String(cat?.slug || ""));
+  const id = normalizeFilterToken(String(cat?.id || ""));
+  const name = normalizeFilterToken(String(cat?.name || ""));
+  if (slug === target || id === target || name === target) return true;
+  // Support broad category aliases like "pizza" -> "veg-pizza", "non-veg-pizza"
+  const singular = target.replace(/s$/, "");
+  return (
+    slug.includes(target) ||
+    name.includes(target) ||
+    (singular.length >= 3 && (slug.includes(singular) || name.includes(singular)))
+  );
+}
+
+function getEffectiveItemPrice(item: any): number {
+  const prices: number[] = [];
+  if (typeof item?.price === "number" && item.price > 0) prices.push(item.price);
+  if (typeof item?.basePrice === "number" && item.basePrice > 0) prices.push(item.basePrice);
+  if (Array.isArray(item?.variants)) {
+    for (const v of item.variants) {
+      const vp = Number(v?.priceModifier ?? v?.price ?? 0);
+      if (Number.isFinite(vp) && vp > 0) prices.push(vp);
+    }
+  }
+  return prices.length > 0 ? Math.min(...prices) : Number(item?.price || 0);
+}
+
 function findBestMatch(query: string, items: any[], isItemParam: boolean) {
   if (!query) return null;
   const normalized = query.toLowerCase().trim();
-  
-  // 1. Try exact match
-  let match = items.find(item => item.name.toLowerCase().trim() === normalized);
+
+  // 0. Exact menu item ID match (used by Mascot openItemOptions tool)
+  let match = items.find((item) => String(item.id) === query.trim());
+  if (match) return match;
+
+  // 1. Try exact name match
+  match = items.find((item) => item.name.toLowerCase().trim() === normalized);
   if (match) return match;
   
   // 2. If it's a specific item parameter (or close match), allow partials
   if (isItemParam) {
-    match = items.find(item => normalized.includes(item.name.toLowerCase().trim()));
+    match = items.find((item) => normalized.includes(item.name.toLowerCase().trim()));
     if (match) return match;
 
-    match = items.find(item => item.name.toLowerCase().trim().includes(normalized));
+    match = items.find((item) => item.name.toLowerCase().trim().includes(normalized));
     if (match) return match;
   } else {
     // For q=..., only allow if length difference is small (<= 6 chars)
-    match = items.find(item => {
+    match = items.find((item) => {
       const nameLower = item.name.toLowerCase().trim();
       const isClose = normalized.includes(nameLower) || nameLower.includes(normalized);
       const lenDiff = Math.abs(normalized.length - nameLower.length);
@@ -45,10 +84,27 @@ function findBestMatch(query: string, items: any[], isItemParam: boolean) {
 
 export default function MenuContentClient({ initialCategories, initialMenuItems, initialDiscounts = [] }: MenuContentClientProps) {
   const searchParams = useSearchParams();
+  const router = useRouter();
   const urlQuery = searchParams.get("q") || "";
+  const urlCategory = searchParams.get("category") || "";
+  const urlCategoryName = searchParams.get("categoryName") || "";
+  const urlVeg = searchParams.get("veg");
+  const urlMaxPriceRaw = searchParams.get("maxPrice");
+  const urlMaxPrice =
+    urlMaxPriceRaw && Number.isFinite(Number(urlMaxPriceRaw)) && Number(urlMaxPriceRaw) > 0
+      ? Number(urlMaxPriceRaw)
+      : null;
   const focusParam = searchParams.get("focus") === "true";
   const itemParam = searchParams.get("item") || "";
+  const customizeParam = searchParams.get("customize") === "true";
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const parsedUrlVeg: "all" | "veg" | "nonveg" =
+    urlVeg === "true" || urlVeg === "veg"
+      ? "veg"
+      : urlVeg === "false" || urlVeg === "nonveg"
+        ? "nonveg"
+        : "all";
 
   // Synchronously compute initial search and highlight state to avoid layout flashes
   let initialSearch = urlQuery;
@@ -61,7 +117,7 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
         initialSearch = "";
         initialHighlight = matched.name;
       }
-    } else if (urlQuery) {
+    } else if (urlQuery && !urlCategory) {
       const matched = findBestMatch(urlQuery, initialMenuItems, false);
       if (matched) {
         initialSearch = "";
@@ -71,37 +127,114 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
   }
   
   const [activeCategory, setActiveCategory] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState(urlCategory);
+  const [categoryNameFilter, setCategoryNameFilter] = useState(urlCategoryName);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [itemHighlight, setItemHighlight] = useState(initialHighlight);
-  const [vegFilter, setVegFilter] = useState<"all" | "veg" | "nonveg">("all");
+  const [vegFilter, setVegFilter] = useState<"all" | "veg" | "nonveg">(parsedUrlVeg);
+  const [maxPriceFilter, setMaxPriceFilter] = useState<number | null>(urlMaxPrice);
   const [showFilters, setShowFilters] = useState(false);
   const sectionRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [itemToCustomize, setItemToCustomize] = useState<MenuItemData | null>(null);
 
-  // Sync searchQuery with URL parameters, clearing filter if matching a specific item name
+  const focusAndHighlightItem = useCallback((targetItem: any, openModal = false) => {
+    if (!targetItem) return;
+    setItemHighlight(targetItem.name);
+    if (openModal) {
+      setItemToCustomize(targetItem as MenuItemData);
+    }
+    setTimeout(() => {
+      const element = document.getElementById(`item-${targetItem.id}`);
+      if (element) {
+        const headerOffset = 64 + 52 + 24;
+        const elementPosition = element.getBoundingClientRect().top;
+        const offsetPosition = elementPosition + window.scrollY - headerOffset;
+        window.scrollTo({ top: offsetPosition, behavior: "smooth" });
+        element.classList.add(
+          "ring-4",
+          "ring-primary/80",
+          "ring-offset-4",
+          "scale-[1.03]",
+          "shadow-2xl",
+          "z-10"
+        );
+        setTimeout(() => {
+          element.classList.remove(
+            "ring-4",
+            "ring-primary/80",
+            "ring-offset-4",
+            "scale-[1.03]",
+            "shadow-2xl",
+            "z-10"
+          );
+        }, 3000);
+      }
+    }, 350);
+  }, []);
+
+  // Sync filters & searchQuery with URL parameters (category, q, veg, maxPrice, item, customize)
   useEffect(() => {
     let finalSearch = urlQuery;
     let finalHighlight = "";
+    let matchedItem: any = null;
 
     if (initialMenuItems.length > 0) {
       if (itemParam) {
-        const matched = findBestMatch(itemParam, initialMenuItems, true);
-        if (matched) {
+        matchedItem = findBestMatch(itemParam, initialMenuItems, true);
+        if (matchedItem) {
           finalSearch = "";
-          finalHighlight = matched.name;
+          finalHighlight = matchedItem.name;
         }
-      } else if (urlQuery) {
-        const matched = findBestMatch(urlQuery, initialMenuItems, false);
-        if (matched) {
+      } else if (urlQuery && !urlCategory) {
+        matchedItem = findBestMatch(urlQuery, initialMenuItems, false);
+        if (matchedItem) {
           finalSearch = "";
-          finalHighlight = matched.name;
+          finalHighlight = matchedItem.name;
         }
       }
     }
 
+    setCategoryFilter(urlCategory);
+    setCategoryNameFilter(urlCategoryName);
+    setVegFilter(parsedUrlVeg);
+    setMaxPriceFilter(urlMaxPrice);
     setSearchQuery(finalSearch);
     setItemHighlight(finalHighlight);
-  }, [urlQuery, itemParam, initialMenuItems]);
+
+    if (urlCategory || urlCategoryName) {
+      setActiveCategory("all");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+    if (customizeParam && matchedItem) {
+      setItemToCustomize(matchedItem as MenuItemData);
+    }
+  }, [urlQuery, urlCategory, urlCategoryName, parsedUrlVeg, urlMaxPrice, itemParam, customizeParam, initialMenuItems]);
+
+  // Listen for live Mascot openItemOptions events when already on /menu
+  useEffect(() => {
+    const onMascotOpenItem = (event: Event) => {
+      const custom = event as CustomEvent<{ menuItemId?: string; itemName?: string }>;
+      const detail = custom.detail;
+      if (!detail || initialMenuItems.length === 0) return;
+      const target =
+        (detail.menuItemId
+          ? initialMenuItems.find((i) => String(i.id) === String(detail.menuItemId))
+          : null) ||
+        (detail.itemName
+          ? findBestMatch(detail.itemName, initialMenuItems, true)
+          : null);
+      if (target) {
+        // Clear narrowing filters so the requested item is visible behind the modal
+        setCategoryFilter("");
+        setSearchQuery("");
+        setVegFilter("all");
+        setMaxPriceFilter(null);
+        focusAndHighlightItem(target, true);
+      }
+    };
+    window.addEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+    return () => window.removeEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+  }, [initialMenuItems, focusAndHighlightItem]);
 
   // Handle automatic focus from header search trigger
   useEffect(() => {
@@ -182,7 +315,12 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
       !searchQuery ||
       item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       item.description?.toLowerCase().includes(searchQuery.toLowerCase());
-    return matchesSearch;
+    const matchesVeg =
+      vegFilter === "all" ||
+      (vegFilter === "veg" ? item.isVeg === true : item.isVeg === false);
+    const matchesMaxPrice =
+      maxPriceFilter === null || getEffectiveItemPrice(item) <= maxPriceFilter;
+    return matchesSearch && matchesVeg && matchesMaxPrice;
   });
 
   // Find the exact highlighted item
@@ -190,8 +328,47 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
     ? initialMenuItems.find(item => item.name.toLowerCase().trim() === itemHighlight.toLowerCase().trim())
     : null;
 
-  // ─── Filter categories by schedule visibility, then group items by category ───
-  const visibleCategories = initialCategories.filter((c) => c.id === "all" || isCategoryVisible(c));
+  // ─── Filter categories by schedule visibility AND active ?category= filter ───
+  const scheduleCategories = initialCategories.filter((c) => c.id === "all" || isCategoryVisible(c));
+  const categoryHasFilteredItems = (cat: any) =>
+    filteredItems.some((item) => item.categoryId === cat.id || item.categoryId === cat.slug);
+
+  let effectiveCategoryMatches = scheduleCategories.filter((c) => {
+    if (c.id === "all") return true;
+    if (!categoryFilter) return true;
+    return matchesCategoryParam(c, categoryFilter);
+  });
+
+  // Fallback to human-readable categoryName (e.g. "Pizza") when a legacy slug has 0 items
+  if (
+    categoryFilter &&
+    categoryNameFilter &&
+    effectiveCategoryMatches.filter((c) => c.id !== "all" && categoryHasFilteredItems(c)).length === 0
+  ) {
+    effectiveCategoryMatches = scheduleCategories.filter(
+      (c) => c.id === "all" || matchesCategoryParam(c, categoryNameFilter)
+    );
+  }
+
+  const visibleCategories = effectiveCategoryMatches;
+
+  const hasActiveFilter =
+    Boolean(categoryFilter) ||
+    Boolean(searchQuery) ||
+    vegFilter !== "all" ||
+    maxPriceFilter !== null;
+
+  const clearAllFilters = useCallback(() => {
+    setSearchQuery("");
+    setCategoryFilter("");
+    setCategoryNameFilter("");
+    setVegFilter("all");
+    setMaxPriceFilter(null);
+    setActiveCategory("all");
+    if (urlCategory || urlCategoryName || urlQuery || urlVeg || urlMaxPriceRaw) {
+      router.replace("/menu");
+    }
+  }, [router, urlCategory, urlCategoryName, urlMaxPriceRaw, urlQuery, urlVeg]);
 
   let groupedItems = visibleCategories.filter((c) => c.id !== "all").map(
     (cat) => {
@@ -341,7 +518,7 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
             <motion.button
               onClick={() => setShowFilters(!showFilters)}
               className={`p-2.5 rounded-xl border transition-colors cursor-pointer ${
-                showFilters || vegFilter !== "all"
+                showFilters || vegFilter !== "all" || maxPriceFilter !== null
                   ? "bg-primary/5 border-primary/20 text-primary"
                   : "bg-warm-100 border-transparent text-warm-500"
               }`}
@@ -351,6 +528,79 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
               <SlidersHorizontal className="w-4 h-4" />
             </motion.button>
           </div>
+
+          {(showFilters || hasActiveFilter) && (
+            <div className="flex flex-wrap items-center gap-2 mt-2.5">
+              {(["all", "veg", "nonveg"] as const).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => setVegFilter(option)}
+                  className={`px-3 py-1 rounded-full text-xs font-bold border transition-colors cursor-pointer ${
+                    vegFilter === option
+                      ? option === "veg"
+                        ? "bg-veg text-white border-veg"
+                        : option === "nonveg"
+                          ? "bg-nonveg text-white border-nonveg"
+                          : "bg-warm-900 text-white border-warm-900"
+                      : "bg-warm-50 text-warm-700 border-warm-200 hover:border-warm-300"
+                  }`}
+                >
+                  {option === "all" ? "All" : option === "veg" ? "Veg Only" : "Non-Veg"}
+                </button>
+              ))}
+
+              {categoryFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategoryFilter("");
+                    setCategoryNameFilter("");
+                    if (urlCategory || urlCategoryName) {
+                      const next = new URLSearchParams(searchParams.toString());
+                      next.delete("category");
+                      next.delete("categoryName");
+                      const qs = next.toString();
+                      router.replace(qs ? `/menu?${qs}` : "/menu");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-primary/10 text-primary border border-primary/25 text-xs font-bold cursor-pointer"
+                >
+                  <span>Category: {categoryNameFilter || categoryFilter}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+
+              {maxPriceFilter !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMaxPriceFilter(null);
+                    if (urlMaxPriceRaw) {
+                      const next = new URLSearchParams(searchParams.toString());
+                      next.delete("maxPrice");
+                      const qs = next.toString();
+                      router.replace(qs ? `/menu?${qs}` : "/menu");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-primary/10 text-primary border border-primary/25 text-xs font-bold cursor-pointer"
+                >
+                  <span>Under ₹{maxPriceFilter}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="text-xs font-bold text-warm-500 hover:text-primary underline ml-1 cursor-pointer"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+          )}
 
         </div>
       </div>
@@ -364,7 +614,7 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
 
       {/* ─── Menu Items ─── */}
       <div className="w-full max-w-[1280px] mx-auto px-4 md:px-6 lg:px-8 py-8">
-        {filteredItems.length === 0 ? (
+        {groupedItems.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center w-full">
             <div className="w-16 h-16 rounded-full bg-warm-100 flex items-center justify-center mb-4 text-warm-400">
               <Search className="w-8 h-8" strokeWidth={1.5} />
@@ -376,10 +626,7 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
               Try adjusting your search or filters
             </p>
             <button
-              onClick={() => {
-                setSearchQuery("");
-                setActiveCategory("all");
-              }}
+              onClick={clearAllFilters}
               className="mt-4 text-primary font-semibold text-sm hover:underline cursor-pointer"
               suppressHydrationWarning={true}
             >

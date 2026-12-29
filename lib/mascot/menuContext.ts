@@ -2,7 +2,7 @@ import prisma from "@/lib/prisma";
 import { getISTDateTime, isScheduleActive } from "@/lib/utils/timeHelper";
 import synonyms from "./synonyms.json";
 
-export const MENU_CONTEXT_TTL_MS = 60_000;
+export const MENU_CONTEXT_TTL_MS = 5 * 60_000;
 
 /**
  * Exact alias mapping matching components/menu/ItemCustomizationModal.tsx
@@ -662,12 +662,18 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
   }
 
   const finalItems = Array.from(uniqueItemsMap.values());
+  // Keep only categories that contain at least 1 live available item so Gemini
+  // and quick chips never point to empty/legacy categories ("Test Category", "General", etc.)
+  const populatedCategoryIds = new Set(finalItems.map((i) => i.categoryId));
+  const populatedCategories = activeCategories
+    .filter((c) => populatedCategoryIds.has(c.id))
+    .map((c) => ({ ...c, name: c.name.trim() }));
   const now = new Date();
   const cachedAt = now.toISOString();
   const expiresAt = new Date(now.getTime() + MENU_CONTEXT_TTL_MS).toISOString();
 
   const ctx: LiveMenuContext = {
-    categories: activeCategories,
+    categories: populatedCategories,
     offScheduleCategories,
     items: finalItems,
     unavailableItems,
@@ -791,19 +797,169 @@ export function invalidateMenuContextCache(): void {
   inFlightPromise = null;
 }
 
+export interface MenuPromptAliasMap {
+  catSlugToAlias: Map<string, string>;
+  aliasToCatSlug: Map<string, string>;
+  itemIdToAlias: Map<string, string>;
+  aliasToItemId: Map<string, string>;
+  variantIdToAlias: Map<string, string>;
+  aliasToVariantId: Map<string, string>;
+  addOnIdToAlias: Map<string, string>;
+  aliasToAddOnId: Map<string, string>;
+  addOnIdToName: Map<string, string>;
+}
+
 /**
- * Produces an ultra-compact token-efficient menu string (~1,000-2,500 tokens max)
- * for the Gemini system prompt, including [NO_OPTIONS] flags and off-schedule/unavailable names.
+ * Deterministic short-alias map (c1, i1, v1, a1) derived purely from LiveMenuContext.
+ * Eliminates repeated 36-char hex UUIDs from the Gemini prompt (~25x token reduction!)
+ * while rehydrating tool calls back to exact DB UUIDs before server-side validation.
+ */
+export function buildMenuPromptAliasMap(menuContext: LiveMenuContext): MenuPromptAliasMap {
+  const catSlugToAlias = new Map<string, string>();
+  const aliasToCatSlug = new Map<string, string>();
+  const itemIdToAlias = new Map<string, string>();
+  const aliasToItemId = new Map<string, string>();
+  const variantIdToAlias = new Map<string, string>();
+  const aliasToVariantId = new Map<string, string>();
+  const addOnIdToAlias = new Map<string, string>();
+  const aliasToAddOnId = new Map<string, string>();
+  const addOnIdToName = new Map<string, string>();
+
+  let catSeq = 1;
+  for (const c of menuContext.categories) {
+    if (!catSlugToAlias.has(c.slug)) {
+      const alias = `c${catSeq++}`;
+      catSlugToAlias.set(c.slug, alias);
+      aliasToCatSlug.set(alias, c.slug);
+    }
+  }
+
+  let itemSeq = 1;
+  let variantSeq = 1;
+  let addOnSeq = 1;
+  for (const item of menuContext.items) {
+    if (!itemIdToAlias.has(item.id)) {
+      const alias = `i${itemSeq++}`;
+      itemIdToAlias.set(item.id, alias);
+      aliasToItemId.set(alias, item.id);
+    }
+    for (const v of item.variants) {
+      if (!variantIdToAlias.has(v.id)) {
+        const alias = `v${variantSeq++}`;
+        variantIdToAlias.set(v.id, alias);
+        aliasToVariantId.set(alias, v.id);
+      }
+    }
+    for (const a of item.addOns) {
+      if (!addOnIdToAlias.has(a.id)) {
+        const alias = `a${addOnSeq++}`;
+        addOnIdToAlias.set(a.id, alias);
+        aliasToAddOnId.set(alias, a.id);
+        addOnIdToName.set(a.id, a.name);
+      }
+    }
+  }
+
+  return {
+    catSlugToAlias,
+    aliasToCatSlug,
+    itemIdToAlias,
+    aliasToItemId,
+    variantIdToAlias,
+    aliasToVariantId,
+    addOnIdToAlias,
+    aliasToAddOnId,
+    addOnIdToName,
+  };
+}
+
+/**
+ * Rehydrates compact prompt aliases (c1, i1, v1, a1) back to authoritative DB IDs/slugs.
+ * Leaves any already-real UUIDs/slugs untouched for backward compatibility.
+ */
+export function rehydrateToolCallAliases(
+  toolCalls: Array<{ name: string; args?: Record<string, unknown> }>,
+  menuContext: LiveMenuContext
+): Array<{ name: string; args: Record<string, unknown> }> {
+  const aliases = buildMenuPromptAliasMap(menuContext);
+  return toolCalls.map((tc) => {
+    const args = { ...(tc.args ?? {}) };
+    if (tc.name === "filterMenu" && typeof args.categorySlug === "string") {
+      args.categorySlug = aliases.aliasToCatSlug.get(args.categorySlug) ?? args.categorySlug;
+    }
+    if (
+      (tc.name === "openItemOptions" || tc.name === "addToCart") &&
+      typeof args.menuItemId === "string"
+    ) {
+      args.menuItemId = aliases.aliasToItemId.get(args.menuItemId) ?? args.menuItemId;
+    }
+    if (tc.name === "addToCart") {
+      if (typeof args.variantId === "string") {
+        args.variantId = aliases.aliasToVariantId.get(args.variantId) ?? args.variantId;
+      }
+      if (Array.isArray(args.addOns)) {
+        args.addOns = args.addOns.map((entry) => {
+          if (!entry || typeof entry !== "object") return entry;
+          const rec = { ...(entry as Record<string, unknown>) };
+          if (typeof rec.id === "string") {
+            rec.id = aliases.aliasToAddOnId.get(rec.id) ?? rec.id;
+          }
+          return rec;
+        });
+      }
+    }
+    return { ...tc, args };
+  });
+}
+
+/**
+ * Produces an ultra-compact token-efficient menu string (~3,000-6,000 tokens instead of ~133,000!)
+ * using deterministic short aliases (c1/i1/v1/a1) and deduplicated add-on templates (G1, G2...),
+ * preserving [NO_OPTIONS] flags, active discounts, variant pricing, and unavailable names.
  */
 export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
+  const aliases = buildMenuPromptAliasMap(menuContext);
+
   const catLine = menuContext.categories
-    .map((c) => `${c.slug}:${c.name}`)
+    .map((c) => `${aliases.catSlugToAlias.get(c.slug) ?? c.slug}:${c.name}`)
     .join(" | ");
 
+  const addOnDictLine =
+    aliases.addOnIdToAlias.size > 0
+      ? `\nADDONS: ${Array.from(aliases.addOnIdToAlias.entries())
+          .map(([id, alias]) => `${alias}:${aliases.addOnIdToName.get(id) ?? id}`)
+          .join(" | ")}`
+      : "";
+
+  const groupSigToKey = new Map<string, string>();
+  const groupDefs: string[] = [];
+  let groupSeq = 1;
+
+  const getAddOnGroupKey = (item: MenuContextItem): string => {
+    if (item.addOns.length === 0) return "";
+    const sig = item.addOns
+      .map(
+        (a) =>
+          `${aliases.addOnIdToAlias.get(a.id) ?? a.id}${
+            a.variantName ? `@${a.variantName}` : ""
+          }:${a.price}`
+      )
+      .join(",");
+    let key = groupSigToKey.get(sig);
+    if (!key) {
+      key = `G${groupSeq++}`;
+      groupSigToKey.set(sig, key);
+      groupDefs.push(`${key}: ${sig}`);
+    }
+    return key;
+  };
+
   const itemLines = menuContext.items.map((item) => {
-    const tag = `${item.isVeg ? "V" : "NV"}${item.isBestSeller ? ",BEST" : ""}`;
+    const catAlias = aliases.catSlugToAlias.get(item.categorySlug) ?? item.categorySlug;
+    const itemAlias = aliases.itemIdToAlias.get(item.id) ?? item.id;
+    const tag = `${item.isVeg ? "V" : "NV"}${item.isBestSeller ? ",B" : ""}`;
     const disc = item.discount
-      ? ` (orig ₹${item.originalDisplayPrice}, ${
+      ? ` (orig ₹${item.originalDisplayPrice},${
           item.discount.type === "percentage"
             ? `${item.discount.value}%OFF`
             : `₹${item.discount.value}OFF`
@@ -811,28 +967,24 @@ export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
       : "";
 
     if (!item.requiresCustomization && item.variants.length === 0) {
-      return `- [${item.categorySlug}] ${item.name} | id=${item.id} | ${tag} | ₹${item.displayPrice}${disc} [NO_OPTIONS]`;
+      return `[${catAlias}] ${itemAlias} ${item.name}|${tag}|₹${item.displayPrice}${disc} [NO_OPTIONS]`;
     }
 
     const vPart =
       item.variants.length > 0
-        ? ` | sizes:${item.variants
-            .map((v) => `${v.name}=${v.id}:₹${v.price}`)
+        ? `|sz:${item.variants
+            .map((v) => `${v.name}=${aliases.variantIdToAlias.get(v.id) ?? v.id}:₹${v.price}`)
             .join(",")}`
-        : ` | ₹${item.displayPrice}`;
-    const aPart =
-      item.addOns.length > 0
-        ? ` | addons:${item.addOns
-            .map(
-              (a) =>
-                `${a.name}${a.variantName ? `@${a.variantName}` : ""}=${a.id}:₹${a.price}`
-            )
-            .join(",")}`
-        : "";
+        : `|₹${item.displayPrice}`;
+    const gKey = getAddOnGroupKey(item);
+    const aPart = gKey ? `|ao:${gKey}` : "";
     const optFlag = !item.requiresCustomization ? " [NO_OPTIONS]" : "";
 
-    return `- [${item.categorySlug}] ${item.name} | id=${item.id} | ${tag}${disc}${vPart}${aPart}${optFlag}`;
+    return `[${catAlias}] ${itemAlias} ${item.name}|${tag}${disc}${vPart}${aPart}${optFlag}`;
   });
+
+  const groupSection =
+    groupDefs.length > 0 ? `\nADDON_GROUPS:\n${groupDefs.join("\n")}` : "";
 
   const unavailLine =
     menuContext.unavailableItems.length > 0
@@ -849,7 +1001,8 @@ export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
       : "";
 
   return `IST: ${menuContext.istTimestamp.dateStr} ${menuContext.istTimestamp.timeStr} (${menuContext.istTimestamp.greeting})
-CATEGORIES: ${catLine}
+ID_FORMAT: Use exact short IDs (c1, i1, v1, a1) from below in tool calls; server maps them to DB IDs automatically.
+CATS: ${catLine}${addOnDictLine}${groupSection}
 ITEMS:
 ${itemLines.join("\n")}${offCatLine}${unavailLine}`;
 }

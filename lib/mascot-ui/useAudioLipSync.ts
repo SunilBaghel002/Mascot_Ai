@@ -74,7 +74,7 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
   const attachAudioElement = useCallback(
     async (audioEl: HTMLAudioElement) => {
       const ctx = await unlockAudioContext();
-      if (!ctx) return;
+      if (!ctx || ctx.state !== "running") return;
 
       if (!analyserRef.current) {
         const analyser = ctx.createAnalyser();

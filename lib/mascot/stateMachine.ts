@@ -1230,7 +1230,7 @@ export function evaluateStateTransition(
       ? `UPI (${paymentVenue})`
       : nextPreferredPayment === "CASH"
         ? `Cash (${paymentVenue})`
-        : `Cash/UPI (${paymentVenue})`;
+        : `Cash या UPI (${paymentVenue})`;
 
   const attemptedSubmit = hasTool("submitOrderToPOS");
   const isDryRunConfirmResponse =
@@ -1486,23 +1486,13 @@ export function evaluateStateTransition(
         { id: "sm-dinein", label: "Dine-In", value: "Dine in kar do" },
       ];
       moodOverride = "speaking";
-    } else if (!nextPreferredPayment) {
-      // ALL order details collected — ask Cash/UPI specifically for Delivery vs Counter!
-      askedPaymentChoice = true;
-      checkoutGateState = "COLLECT_CUSTOMER_INFO";
-      hasSeenSummary = false;
-      toolCalls = toolCalls.filter(
-        (t) =>
-          t.name !== "submitOrderToPOS" &&
-          t.name !== "requestOrderConfirmation" &&
-          t.name !== "showOrderSummary"
-      );
-      replyTextHindi = buildPaymentAskHindi(effectiveOrderType);
-      displayText = replyTextHindi;
-      quickChipsOverride = buildPaymentChoiceChips(hasValidPhone, effectiveOrderType);
-      moodOverride = "speaking";
-    } else if (spokenPayment || isConfirmingExistingPhone || isLocationSharedAck) {
-      // Payment preference JUST answered (or phone confirmed with payment already set) -> advance straight to FINAL_SUMMARY!
+    } else if (
+      isCheckoutOrSummaryAttempt ||
+      spokenPayment ||
+      isConfirmingExistingPhone ||
+      isLocationSharedAck
+    ) {
+      // No Cash/UPI blocking gate — website accepts Cash or UPI directly at counter/delivery!
       checkoutGateState = "FINAL_SUMMARY";
       hasSeenSummary = true;
       if (!hasTool("showOrderSummary")) {
@@ -1515,7 +1505,7 @@ export function evaluateStateTransition(
         hasValidPhone && effectivePhone
           ? `, नंबर ${formatPhoneForSpeech(effectivePhone)}`
           : "";
-      replyTextHindi = `फाइनल बिल: कुल ${grandTotal} रुपये (5% GST सहित), ${effectiveOrderType}${phoneReadback}, पेमेंट ${paymentLabelHindi}। क्या ऑर्डर कन्फ़र्म कर दूँ?`;
+      replyTextHindi = `फाइनल बिल: कुल ${grandTotal} रुपये (5% GST सहित), ${effectiveOrderType}${phoneReadback}। पेमेंट ${paymentVenue} Cash या UPI से होगी — क्या ऑर्डर कन्फ़र्म कर दूँ?`;
       displayText = replyTextHindi;
       moodOverride = "speaking";
     }
@@ -1703,10 +1693,21 @@ export function evaluateStateTransition(
             : ["name", "phone"]
         );
       }
-    } else if (cartSnapshot.length > 0 && !askedPaymentChoice && !nextPreferredPayment && effectiveOrderType && !missingDeliveryLocation) {
-      replyTextHindi = buildPaymentAskHindi(effectiveOrderType);
+    } else if (cartSnapshot.length > 0 && effectiveOrderType && !missingDeliveryLocation) {
+      nextState = "FINAL_SUMMARY";
+      hasSeenSummary = true;
+      if (!hasTool("showOrderSummary")) {
+        toolCalls.push({ name: "showOrderSummary", args: {} });
+      }
+      if (!hasTool("requestOrderConfirmation")) {
+        toolCalls.push({ name: "requestOrderConfirmation", args: { summaryReadBack: true } });
+      }
+      const phoneReadback =
+        hasValidPhone && effectivePhone
+          ? `, नंबर ${formatPhoneForSpeech(effectivePhone)}`
+          : "";
+      replyTextHindi = `फाइनल बिल: कुल ${grandTotal} रुपये (5% GST सहित), ${effectiveOrderType}${phoneReadback}। पेमेंट ${paymentVenue} Cash या UPI से होगी — क्या ऑर्डर कन्फ़र्म कर दूँ?`;
       displayText = replyTextHindi;
-      quickChipsOverride = buildPaymentChoiceChips(hasValidPhone, effectiveOrderType);
     } else if (cartSnapshot.length === 0 && effectiveOrderType === "DINE_IN") {
       replyTextHindi = `जी, Dine-In सेट कर दिया है! बताइए, आप क्या ऑर्डर करना पसंद करेंगे — ${formatLiveCategoryNames(menuContext)}?`;
       displayText = replyTextHindi;
