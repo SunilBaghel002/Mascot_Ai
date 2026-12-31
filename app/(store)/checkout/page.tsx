@@ -19,6 +19,8 @@ import {
   AlertTriangle,
   Compass,
 } from "lucide-react";
+import { cartBill } from "@/lib/cartBill";
+import { useMascotStore } from "@/lib/mascot-bridge/useMascotStore";
 import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
 import VegBadge from "@/components/menu/VegBadge";
@@ -27,7 +29,9 @@ export default function CheckoutPage() {
   const router = useRouter();
   const { items, getCartTotal, getCartCount, clearCart } = useCartStore();
   const [mounted, setMounted] = useState(false);
-  const [orderType, setOrderType] = useState<"delivery" | "pickup" | "dine_in">("delivery");
+  const [chosenType, setOrderType] = useState<"delivery" | "pickup" | "dine_in">();
+  const sessionType = useMascotStore(s => s.hasGreeted ? s.orderType : null);
+  const orderType = chosenType ?? (sessionType === "DINE_IN" ? "dine_in" : sessionType === "PICKUP" ? "pickup" : "delivery");
   const [showSummary, setShowSummary] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -90,10 +94,9 @@ export default function CheckoutPage() {
 
   // Fetch delivery fee dynamically
   const count = getCartCount();
-  const total = getCartTotal();
-  const tax = Math.round(total * 0.05);
+  const total = cartBill(getCartTotal()).subtotal;
   const deliveryFee = orderType === "delivery" && deliveryResult ? deliveryResult.deliveryFee : 0;
-  const grandTotal = Math.max(0, total + tax + deliveryFee);
+  const { tax, grandTotal } = cartBill(total, deliveryFee);
 
   useEffect(() => {
     if (orderType !== "delivery" || !coordinates || !total) {
@@ -101,6 +104,7 @@ export default function CheckoutPage() {
       return;
     }
 
+    let active = true;
     const fetchDeliveryFee = async () => {
       setLoadingFee(true);
       try {
@@ -115,19 +119,20 @@ export default function CheckoutPage() {
         });
         if (res.ok) {
           const data = await res.json();
-          setDeliveryResult(data);
+          if (active) setDeliveryResult(data);
         } else {
-          setDeliveryResult(null);
+          if (active) setDeliveryResult(null);
         }
       } catch (err) {
         console.error("Error fetching delivery fee:", err);
-        setDeliveryResult(null);
+        if (active) setDeliveryResult(null);
       } finally {
-        setLoadingFee(false);
+        if (active) setLoadingFee(false);
       }
     };
 
     fetchDeliveryFee();
+    return () => { active = false; };
   }, [coordinates, total, orderType]);
 
   useEffect(() => {
@@ -592,7 +597,7 @@ export default function CheckoutPage() {
                     <div key={item.id} className="flex justify-between items-start gap-3 text-sm">
                       <div className="flex-1">
                         <div className="flex items-center gap-2">
-                          <VegBadge isVeg={true} size="sm" />
+                          <VegBadge isVeg={item.isVeg ?? true} size="sm" />
                           <span className="font-bold text-white/90">
                             {item.quantity}x {item.name}
                           </span>
@@ -602,6 +607,9 @@ export default function CheckoutPage() {
                             {item.variant.name}
                           </span>
                         )}
+                        {item.addOns?.map(a => (
+                          <span key={a.id} className="text-xs block ml-5">+ {a.quantity}x {a.name}</span>
+                        ))}
                       </div>
                       <span className="font-bold text-white/70">₹{item.totalPrice}</span>
                     </div>

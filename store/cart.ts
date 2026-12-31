@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { persist, createJSONStorage } from 'zustand/middleware';
 
 export interface CartItem {
   id: string; // Unique ID for the cart line item (e.g. uuid)
@@ -9,6 +9,7 @@ export interface CartItem {
   quantity: number;
   imageUrl?: string;
   categoryId?: string;
+  isVeg?: boolean;
   variant?: {
     id: string;
     name: string;
@@ -32,7 +33,10 @@ export interface CartAddOnOperation {
 }
 
 interface CartStore {
+  cartId: string;
   items: CartItem[];
+  lastEditId?: string;
+  commitEdit: (turnId: string, expected: CartItem[], items: CartItem[]) => boolean;
   addItem: (item: CartItem) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
@@ -63,7 +67,16 @@ function recomputeCartLineTotal(item: CartItem): number {
 export const useCartStore = create<CartStore>()(
   persist(
     (set, get) => ({
+      cartId: "",
       items: [],
+      // One persisted update for the whole priced projection, including its replay marker.
+      commitEdit: (turnId, expected, items) => {
+        const current = get();
+        if (current.lastEditId === turnId || current.items !== expected ||
+            new Set(items.map(item => item.id)).size !== items.length) return false;
+        set({ items, lastEditId: turnId, cartId: expected.length ? current.cartId : crypto.randomUUID() });
+        return get().items === items;
+      },
       addItem: (item) => {
         set((state) => {
           const itemKey = normalizeAddOnsForKey(item.addOns);
@@ -86,6 +99,7 @@ export const useCartStore = create<CartStore>()(
             return { items: newItems };
           }
           return {
+            cartId: state.items.length ? state.cartId : crypto.randomUUID(),
             items: [...state.items, { ...item, totalPrice: recomputeCartLineTotal(item) }],
           };
         });
@@ -187,6 +201,7 @@ export const useCartStore = create<CartStore>()(
     }),
     {
       name: 'hello-pizza-cart',
+      storage: createJSONStorage(() => sessionStorage),
     }
   )
 );

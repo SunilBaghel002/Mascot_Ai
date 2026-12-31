@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { persist, createJSONStorage } from "zustand/middleware";
 
 // Configure NEXT_PUBLIC_GOOGLE_MAPS_API_KEY in .env (do NOT hardcode keys in client code)
 const GOOGLE_MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
@@ -75,7 +75,7 @@ async function reverseGeocode(lat: number, lng: number): Promise<string> {
 
 export const useLocationStore = create<LocationState>()(
   persist(
-    (set, get) => ({
+    (set) => ({
       address: null,
       coordinates: null,
       isDetecting: false,
@@ -85,7 +85,7 @@ export const useLocationStore = create<LocationState>()(
         set({ isDetecting: true });
 
         if (!("geolocation" in navigator)) {
-          set({ isDetecting: false, address: "Connaught Place, New Delhi" });
+          set({ isDetecting: false, address: null, coordinates: null });
           return;
         }
 
@@ -100,7 +100,7 @@ export const useLocationStore = create<LocationState>()(
                 maximumAge: 0,
               });
             });
-          } catch (firstError) {
+          } catch {
             // Fallback to low accuracy which is faster and reliable
             position = await new Promise<GeolocationPosition>((resolve, reject) => {
               navigator.geolocation.getCurrentPosition(resolve, reject, {
@@ -117,27 +117,15 @@ export const useLocationStore = create<LocationState>()(
           const formattedAddress = await reverseGeocode(latitude, longitude);
           set({ address: formattedAddress, isDetecting: false });
           
-        } catch (error: any) {
-          let message = "Location access denied";
-          if (error?.code === 1) message = "Permission denied";
-          else if (error?.code === 2) message = "Position unavailable";
-          else if (error?.code === 3) message = "Request timed out";
-          
-          console.warn("Geolocation warning failed fallback:", message);
-          
-          // Fallback to default coordinates & address so app doesn't stay in broken state
-          const defaultLat = Number(process.env.NEXT_PUBLIC_CAFE_LAT || 28.33783755243623);
-          const defaultLng = Number(process.env.NEXT_PUBLIC_CAFE_LNG || 77.32388555917792);
-          set({ 
-            coordinates: { lat: defaultLat, lng: defaultLng }, 
-            address: "Connaught Place, New Delhi", 
-            isDetecting: false 
-          });
+        } catch {
+          // A failed GPS lookup is not evidence of a deliverable location.
+          set({ coordinates: null, address: null, isDetecting: false });
         }
       },
     }),
     {
       name: "hello-pizza-location",
+      storage: createJSONStorage(() => sessionStorage),
       partialize: (state) => ({
         address: state.address,
         coordinates: state.coordinates,
