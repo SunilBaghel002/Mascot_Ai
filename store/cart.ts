@@ -23,14 +23,41 @@ export interface CartItem {
   totalPrice: number;
 }
 
+export interface CartAddOnOperation {
+  action: "add" | "remove" | "set_quantity";
+  addOnId: string;
+  name?: string;
+  price?: number;
+  quantity?: number;
+}
+
 interface CartStore {
   items: CartItem[];
   addItem: (item: CartItem) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
+  modifyItemAddOns: (id: string, operations: CartAddOnOperation[]) => void;
+  replaceItem: (oldCartItemId: string, newItem: CartItem) => void;
   clearCart: () => void;
   getCartTotal: () => number;
   getCartCount: () => number;
+}
+
+function normalizeAddOnsForKey(addOns?: CartItem["addOns"]): string {
+  if (!addOns || addOns.length === 0) return "[]";
+  return JSON.stringify(
+    [...addOns]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((a) => ({ id: a.id, q: Math.max(1, a.quantity || 1) }))
+  );
+}
+
+function recomputeCartLineTotal(item: CartItem): number {
+  const unitPrice =
+    item.variant?.price && item.variant.price > 0 ? item.variant.price : item.price;
+  const addonsPrice =
+    item.addOns?.reduce((a, b) => a + b.price * Math.max(1, b.quantity || 1), 0) || 0;
+  return Math.round((unitPrice + addonsPrice) * item.quantity * 100) / 100;
 }
 
 export const useCartStore = create<CartStore>()(
@@ -39,25 +66,28 @@ export const useCartStore = create<CartStore>()(
       items: [],
       addItem: (item) => {
         set((state) => {
-          // Check if identical item (same variant & addons) exists
+          const itemKey = normalizeAddOnsForKey(item.addOns);
+          // Check if identical item (same variant & sorted addons with quantities) exists
           const existingItemIndex = state.items.findIndex(
             (i) =>
               i.menuItemId === item.menuItemId &&
               i.variant?.id === item.variant?.id &&
-              JSON.stringify(i.addOns) === JSON.stringify(item.addOns)
+              normalizeAddOnsForKey(i.addOns) === itemKey
           );
 
           if (existingItemIndex > -1) {
             const newItems = [...state.items];
-            newItems[existingItemIndex].quantity += item.quantity;
-            const unitPrice = item.variant?.price && item.variant.price > 0 
-              ? item.variant.price 
-              : item.price;
-            const addonsPrice = item.addOns?.reduce((a, b) => a + (b.price * (b.quantity || 1)), 0) || 0;
-            newItems[existingItemIndex].totalPrice = (unitPrice + addonsPrice) * newItems[existingItemIndex].quantity;
+            const updated: CartItem = {
+              ...newItems[existingItemIndex]!,
+              quantity: newItems[existingItemIndex]!.quantity + item.quantity,
+            };
+            updated.totalPrice = recomputeCartLineTotal(updated);
+            newItems[existingItemIndex] = updated;
             return { items: newItems };
           }
-          return { items: [...state.items, item] };
+          return {
+            items: [...state.items, { ...item, totalPrice: recomputeCartLineTotal(item) }],
+          };
         });
       },
       removeItem: (id) =>
@@ -66,20 +96,87 @@ export const useCartStore = create<CartStore>()(
         set((state) => ({
           items: state.items.map((item) => {
             if (item.id === id) {
-              const unitPrice = item.variant?.price && item.variant.price > 0 
-                ? item.variant.price 
-                : item.price;
-              const addonsPrice = item.addOns?.reduce((a, b) => a + (b.price * (b.quantity || 1)), 0) || 0;
-              const baseAndAddonsPrice = unitPrice + addonsPrice;
-              return {
-                ...item,
-                quantity,
-                totalPrice: baseAndAddonsPrice * quantity,
-              };
+              const updated: CartItem = { ...item, quantity };
+              updated.totalPrice = recomputeCartLineTotal(updated);
+              return updated;
             }
             return item;
           }),
         })),
+      modifyItemAddOns: (id, operations) =>
+        set((state) => ({
+          items: state.items.map((item) => {
+            if (item.id !== id) return item;
+            const addOns = (item.addOns ?? []).map((a) => ({ ...a }));
+            for (const op of operations) {
+              const idx = addOns.findIndex((a) => a.id === op.addOnId);
+              const delta = Math.max(1, Math.min(5, Math.round(op.quantity ?? 1)));
+              if (op.action === "add") {
+                if (idx >= 0) {
+                  addOns[idx]!.quantity = Math.min(5, (addOns[idx]!.quantity || 1) + delta);
+                  if (typeof op.price === "number") addOns[idx]!.price = op.price;
+                } else if (op.name && typeof op.price === "number") {
+                  addOns.push({
+                    id: op.addOnId,
+                    name: op.name,
+                    price: op.price,
+                    quantity: delta,
+                  });
+                }
+              } else if (op.action === "remove") {
+                if (idx >= 0) {
+                  const currentQty = addOns[idx]!.quantity || 1;
+                  if (op.quantity !== undefined && currentQty > delta) {
+                    addOns[idx]!.quantity = currentQty - delta;
+                  } else {
+                    addOns.splice(idx, 1);
+                  }
+                }
+              } else if (op.action === "set_quantity") {
+                const targetQty = Math.max(0, Math.min(5, Math.round(op.quantity ?? 0)));
+                if (targetQty <= 0) {
+                  if (idx >= 0) addOns.splice(idx, 1);
+                } else if (idx >= 0) {
+                  addOns[idx]!.quantity = targetQty;
+                  if (typeof op.price === "number") addOns[idx]!.price = op.price;
+                } else if (op.name && typeof op.price === "number") {
+                  addOns.push({
+                    id: op.addOnId,
+                    name: op.name,
+                    price: op.price,
+                    quantity: targetQty,
+                  });
+                }
+              }
+            }
+            const updated: CartItem = { ...item, addOns };
+            updated.totalPrice = recomputeCartLineTotal(updated);
+            return updated;
+          }),
+        })),
+      replaceItem: (oldCartItemId, newItem) =>
+        set((state) => {
+          const remaining = state.items.filter((item) => item.id !== oldCartItemId);
+          const itemKey = normalizeAddOnsForKey(newItem.addOns);
+          const existingIdx = remaining.findIndex(
+            (i) =>
+              i.menuItemId === newItem.menuItemId &&
+              i.variant?.id === newItem.variant?.id &&
+              normalizeAddOnsForKey(i.addOns) === itemKey
+          );
+          if (existingIdx > -1) {
+            const updated: CartItem = {
+              ...remaining[existingIdx]!,
+              quantity: remaining[existingIdx]!.quantity + newItem.quantity,
+            };
+            updated.totalPrice = recomputeCartLineTotal(updated);
+            remaining[existingIdx] = updated;
+            return { items: remaining };
+          }
+          return {
+            items: [...remaining, { ...newItem, totalPrice: recomputeCartLineTotal(newItem) }],
+          };
+        }),
       clearCart: () => set({ items: [] }),
       getCartTotal: () => {
         return get().items.reduce((total, item) => total + item.totalPrice, 0);

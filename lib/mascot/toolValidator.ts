@@ -17,11 +17,16 @@ import {
 } from "./normalizer";
 import {
   AddToCartArgsSchema,
+  ClearCartArgsSchema,
   FilterMenuArgsSchema,
   INDIAN_MOBILE_REGEX,
+  ModifyCartItemAddOnsArgsSchema,
   OpenItemOptionsArgsSchema,
+  OrderMultipleItemsArgsSchema,
   RemoveFromCartArgsSchema,
+  ReplaceCartItemArgsSchema,
   RequestOrderConfirmationArgsSchema,
+  ResolveMenuCriteriaOrderArgsSchema,
   SetCustomerInfoArgsSchema,
   SetOrderTypeArgsSchema,
   UpdateCartItemArgsSchema,
@@ -152,7 +157,7 @@ export function isAvailabilityQuestion(transcript: string): boolean {
 
   // Explicit ordering commands override question detection
   if (
-    /(add\s*kar|daal\s*do|dal\s*do|de\s*do|laga\s*do|bhej\s*do|order\s*kar|jod\s*do|pack\s*kar|ले\s*लूंगा|दे\s*दो|डाल\s*दो|लगा\s*दो|ऐड\s*कर|जोड़\s*दो|ऑर्डर\s*कर)/i.test(
+    /(add\s*kar|add[\s-]*ons?\s+kar|daal\s*do|dal\s*do|de\s*do|laga\s*do|bhej\s*do|order\s*kar|jod\s*do|pack\s*kar|kar\s*do|ले\s*लूंगा|दे\s*दो|डाल\s*दो|लगा\s*दो|ऐड\s*कर|जोड़\s*दो|ऑर्डर\s*कर|कर\s*दो)/i.test(
       lower
     )
   ) {
@@ -229,6 +234,79 @@ function formatItemSuggestionsHindi(items: MenuContextItem[]): string {
   return items
     .map((i) => `${i.name} (₹${i.displayPrice})`)
     .join(" या ");
+}
+
+const BROAD_FAMILY_PATTERNS: ReadonlyArray<{
+  slug: string;
+  label: string;
+  broadRegex: RegExp;
+  specificModifierRegex: RegExp;
+}> = [
+  {
+    slug: "pizza",
+    label: "All Pizzas",
+    broadRegex: /\b(?:pizza|pizzas|piza|pijja|pizz|peezza)\b|पिज़्ज़ा|पिज्जा|पिज़ा|पिजा|पीज़ा|पीज्जा/i,
+    specificModifierRegex: /\b(?:premium|mania|classic|thin\s*crust|loaded|cheese\s*burst|combo|non[\s-]*veg)\b|प्रीमियम|मेनिया|क्लासिक|कॉम्बो/i,
+  },
+  {
+    slug: "burger",
+    label: "All Burgers",
+    broadRegex: /\b(?:burger|burgers|burgur)\b|बर्गर/i,
+    specificModifierRegex: /\b(?:premium|classic|double|combo|cheese\s*burst|maharaja|paneer)\b|प्रीमियम|क्लासिक|कॉम्बो/i,
+  },
+  {
+    slug: "momo",
+    label: "All Momos",
+    broadRegex: /\b(?:momo|momos)\b|मोमो/i,
+    specificModifierRegex: /\b(?:tandoori|kurkure|fried|steam|combo|gravy|cheese)\b|तंदूरी|कुरकुरे|स्टीम/i,
+  },
+  {
+    slug: "drink",
+    label: "Drinks & Beverages",
+    broadRegex: /\b(?:drinks?|beverages?|cold\s*drinks?|mocktails?|coolers?|shakes?)\b|ड्रिंक्स?|कोल्ड\s*ड्रिंक्स?|शेक|ठंडा/i,
+    specificModifierRegex: /\b(?:coffee|mocktail|mojito|soda|water|lassi)\b|कॉफी|कॉफ़ी|मोहितो/i,
+  },
+  {
+    slug: "pasta",
+    label: "All Pasta",
+    broadRegex: /\b(?:pasta|pastas)\b|पास्ता/i,
+    specificModifierRegex: /\b(?:red\s*sauce|white\s*sauce|mix\s*sauce|baked)\b/i,
+  },
+  {
+    slug: "sandwich",
+    label: "All Sandwiches",
+    broadRegex: /\b(?:sandwich|sandwiches)\b|सैंडविच/i,
+    specificModifierRegex: /\b(?:club|grilled|cheese|bombay|paneer)\b/i,
+  },
+];
+
+export function isBroadOnlySearchQuery(query: string | undefined): boolean {
+  if (!query) return true;
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return true;
+  return BROAD_FAMILY_PATTERNS.some((fam) => {
+    const stripped = trimmed
+      .replace(new RegExp(fam.broadRegex.source, "gi"), "")
+      .replace(/\b(?:all|sabhi|saare|sare|menu|list|items?|options?|dikhao|सभी|सारे|दिखाओ)\b/gi, "")
+      .replace(/[\s,।!?-]+/g, "");
+    return stripped.length === 0;
+  });
+}
+
+export function detectBroadFamilySlug(
+  transcript: string,
+  rawSlug?: string
+): { slug: string; label: string } | null {
+  for (const fam of BROAD_FAMILY_PATTERNS) {
+    const matchesTranscript = fam.broadRegex.test(transcript);
+    const matchesRaw = rawSlug ? fam.broadRegex.test(rawSlug) : false;
+    if (!matchesTranscript && !matchesRaw) continue;
+    // Only collapse to broad family if the user did NOT ask for a specific sub-category
+    if (fam.specificModifierRegex.test(transcript)) return null;
+    if (rawSlug && fam.specificModifierRegex.test(rawSlug) && !matchesTranscript) return null;
+    return { slug: fam.slug, label: fam.label };
+  }
+  return null;
 }
 
 function resolveCategorySlug(rawSlug: string | undefined, menu: LiveMenuContext): string | undefined {
@@ -313,19 +391,27 @@ export function validateAndSanitizeToolCalls(params: {
 
     switch (raw.name) {
       case "filterMenu": {
+        const rawSlugStr = typeof args.categorySlug === "string" ? args.categorySlug : undefined;
+        const rawSearchStr =
+          typeof args.searchQuery === "string" && args.searchQuery.trim()
+            ? args.searchQuery.trim()
+            : undefined;
+        const searchIsBroadOnly = isBroadOnlySearchQuery(rawSearchStr);
+        const broadFamily = searchIsBroadOnly
+          ? detectBroadFamilySlug(transcript, rawSlugStr || rawSearchStr)
+          : null;
         const parsed = FilterMenuArgsSchema.safeParse({
-          categorySlug:
-            typeof args.categorySlug === "string"
-              ? resolveCategorySlug(args.categorySlug, menuContext)
+          categorySlug: broadFamily
+            ? broadFamily.slug
+            : rawSlugStr
+              ? resolveCategorySlug(rawSlugStr, menuContext)
               : undefined,
-          categoryName:
-            typeof args.categoryName === "string" && args.categoryName.trim()
+          categoryName: broadFamily
+            ? broadFamily.label
+            : typeof args.categoryName === "string" && args.categoryName.trim()
               ? args.categoryName.trim()
               : undefined,
-          searchQuery:
-            typeof args.searchQuery === "string" && args.searchQuery.trim()
-              ? args.searchQuery.trim()
-              : undefined,
+          searchQuery: broadFamily && searchIsBroadOnly ? undefined : rawSearchStr,
           isVeg: typeof args.isVeg === "boolean" ? args.isVeg : undefined,
           maxPrice:
             typeof args.maxPrice === "number" && args.maxPrice > 0
@@ -467,7 +553,7 @@ export function validateAndSanitizeToolCalls(params: {
             const sizeList = item.variants
               .map((v) => `${v.name} ₹${v.price}`)
               .join(", ");
-            replyOverrideHindi = `${item.name} के लिए कौन सा साइज़ चाहिए जी? हमारे पास ${sizeList} उपलब्ध हैं।`;
+            replyOverrideHindi = `${item.name} के लिए कौन सा साइज़ चाहिए जी? सभी ऑप्शन स्क्रीन पर दिख रहे हैं।`;
             replyOverrideDisplay = replyOverrideHindi;
             moodOverride = "speaking";
             quickChipsOverride = item.variants.slice(0, 4).map((v) => ({
@@ -627,6 +713,12 @@ export function validateAndSanitizeToolCalls(params: {
         break;
       }
 
+      case "clearCart": {
+        const parsed = ClearCartArgsSchema.safeParse(raw.args ?? {});
+        validatedCalls.push({ name: "clearCart", args: parsed.success ? parsed.data : {} });
+        break;
+      }
+
       case "showOrderSummary": {
         if (cartSnapshot.length === 0) {
           validationErrors.push("EMPTY_CART_SUMMARY_BLOCKED");
@@ -758,6 +850,46 @@ export function validateAndSanitizeToolCalls(params: {
           args: parsed.data,
         });
         quickChipsOverride = CONFIRM_CHIPS;
+        break;
+      }
+
+      case "modifyCartItemAddOns": {
+        const parsed = ModifyCartItemAddOnsArgsSchema.safeParse(raw.args);
+        if (!parsed.success) {
+          validationErrors.push("MODIFY_ADDONS_INVALID_ARGS");
+          break;
+        }
+        validatedCalls.push({ name: "modifyCartItemAddOns", args: parsed.data });
+        break;
+      }
+
+      case "replaceCartItem": {
+        const parsed = ReplaceCartItemArgsSchema.safeParse(raw.args);
+        if (!parsed.success) {
+          validationErrors.push("REPLACE_ITEM_INVALID_ARGS");
+          break;
+        }
+        validatedCalls.push({ name: "replaceCartItem", args: parsed.data });
+        break;
+      }
+
+      case "orderMultipleItems": {
+        const parsed = OrderMultipleItemsArgsSchema.safeParse(raw.args);
+        if (!parsed.success) {
+          validationErrors.push("ORDER_MULTI_INVALID_ARGS");
+          break;
+        }
+        validatedCalls.push({ name: "orderMultipleItems", args: parsed.data });
+        break;
+      }
+
+      case "resolveMenuCriteriaOrder": {
+        const parsed = ResolveMenuCriteriaOrderArgsSchema.safeParse(raw.args);
+        if (!parsed.success) {
+          validationErrors.push("MENU_CRITERIA_INVALID_ARGS");
+          break;
+        }
+        validatedCalls.push({ name: "resolveMenuCriteriaOrder", args: parsed.data });
         break;
       }
 
@@ -982,63 +1114,54 @@ function buildReplyFromToolCalls(
   const primary = toolCalls[0];
 
   switch (primary.name) {
-    case "filterMenu": {
-      const target =
-        primary.args.searchQuery ||
-        primary.args.categoryName ||
-        menuContext?.categories.find((c) => c.slug === primary.args.categorySlug)?.name ||
-        primary.args.categorySlug ||
-        "आइटम्स";
-      const vegPrefix = primary.args.isVeg === true ? "वेज " : primary.args.isVeg === false ? "नॉन-वेज " : "";
-      const budgetSuffix = primary.args.maxPrice ? ` ₹${primary.args.maxPrice} के अंदर` : "";
-      return `ये लीजिए जी, मैंने स्क्रीन पर सिर्फ़ ${vegPrefix}${target}${budgetSuffix} दिखा दिए हैं। आप क्या लेना पसंद करेंगे?`;
-    }
+    case "filterMenu":
+      return "स्क्रीन पर दिखा दिए हैं — बताइए कौन सा चाहिए?";
     case "openItemOptions": {
       const item = menuContext?.items.find((i) => i.id === primary.args.menuItemId);
       if (item && item.variants.length > 0) {
-        const sizeList = item.variants.map((v) => `${v.name} ₹${v.price}`).join(", ");
-        const addonNote = item.addOns.length > 0 ? " और कोई Extra Cheese या add-on चाहिए?" : "";
-        return `${item.name} के लिए कौन सा साइज़ चाहिए जी? हमारे पास ${sizeList} उपलब्ध हैं${addonNote}`;
+        return "स्क्रीन पर साइज़ दिख रहे हैं — कौन सा चाहिए?";
       }
-      return `${primary.args.itemName} के लिए अपने पसंदीदा options चुन लीजिए जी!`;
+      return "टॉपिंग्स स्क्रीन पर हैं — कोई चाहिए या ऐसे ही जोड़ दूँ?";
     }
-    case "addToCart": {
-      const variantPart = primary.args.variantName ? ` (${primary.args.variantName})` : "";
-      const addOnTotal = (primary.args.addOns ?? []).reduce(
-        (sum, a) => sum + a.price * a.quantity,
-        0
-      );
-      const unitTotal = primary.args.authoritativeUnitPrice + addOnTotal;
-      const lineTotal = unitTotal * primary.args.quantity;
-      return `जी, ${primary.args.quantity} ${primary.args.itemName}${variantPart} कार्ट में जोड़ दिया गया है (₹${lineTotal})। कुछ और जोड़ें या checkout करें?`;
-    }
+    case "addToCart":
+      return "जुड़ गया! कुछ और चाहिए या चेकआउट करें?";
     case "removeFromCart":
-      return "जी, वो आइटम कार्ट से हटा दिया गया है। कुछ और जोड़ना चाहेंगे?";
+      return "हटा दिया! कुछ और जोड़ना है?";
     case "updateCartItem":
       return primary.args.quantity <= 0
-        ? "जी, वो आइटम कार्ट से हटा दिया गया है।"
-        : `जी, quantity ${primary.args.quantity} कर दी गई है। कुछ और चाहिए या checkout करें?`;
+        ? "हटा दिया! कुछ और जोड़ना है?"
+        : `जी, मात्रा ${primary.args.quantity} कर दी! कुछ और चाहिए?`;
     case "setOrderType": {
       if (primary.args.orderType === "DELIVERY") {
-        return "जी, Delivery ऑर्डर सेट कर दिया है। कृपया अपनी GPS लोकेशन और पूरा पता शेयर कर दीजिए।";
+        return "डिलीवरी के लिए GPS लोकेशन और पता बता दीजिए।";
       }
       if (primary.args.orderType === "PICKUP") {
-        return "जी, Self Pickup सेट कर दिया है। कृपया अपना नाम और 10 अंकों का मोबाइल नंबर बता दीजिए।";
+        return "पिकअप के लिए नाम और फ़ोन नंबर बता दीजिए।";
       }
-      return "जी, Dine In सेट कर दिया है। क्या आपका नाम बता सकते हैं? फ़ोन नंबर Dine In के लिए optional है।";
+      return "ठीक है, पेमेंट काउंटर पर कर दीजिएगा। नाम बता दीजिए?";
     }
+    case "clearCart":
+      return "जी, कार्ट खाली कर दी! कुछ और ऑर्डर करना हो तो बताइए।";
     case "showOrderSummary":
-      return "ये रहा आपका पूरा बिल और 5% GST स्क्रीन पर। कृपया ऑर्डर टाइप और डिटेल्स देख लीजिए जी।";
+      return "स्क्रीन पर समरी है — देख लीजिए और कन्फ़र्म कीजिए।";
     case "requestDeliveryLocation":
-      return "डिलीवरी फ़ीस कैलकुलेट करने के लिए कृपया 'Detect My Location' दबाएं, या आप Self Pickup / Dine In चुन सकते हैं।";
+      return "डिलीवरी के लिए लोकेशन डिटेक्ट कीजिए, या Pickup चुनें।";
     case "requestOrderConfirmation":
-      return "क्या सब कुछ सही है जी? मैं आपका ऑर्डर किचन में भेज दूँ?";
+      return "सब सही है? ऑर्डर कन्फ़र्म कर दूँ?";
     case "setCustomerInfo":
       return primary.args.phone
         ? `जी, मैंने आपका नंबर ${formatPhoneForSpeech(primary.args.phone)} सेव कर लिया है। क्या ये सही है?`
-        : "जी, आपकी डिटेल्स सेव कर ली गई हैं।";
+        : "जी, डिटेल्स सेव हो गईं!";
+    case "modifyCartItemAddOns":
+      return "हो गया, टॉपिंग्स अपडेट कर दी हैं! कुछ और बदलना है?";
+    case "replaceCartItem":
+      return "बदल दिया! कुछ और चाहिए या चेकआउट करें?";
+    case "orderMultipleItems":
+      return "जी, सभी आइटम चेक कर लिए!";
+    case "resolveMenuCriteriaOrder":
+      return "बढ़िया विकल्प ढूंढ लिया है!";
     case "submitOrderToPOS":
-      return "धन्यवाद जी! आपका ऑर्डर किचन में भेजा जा रहा है।";
+      return "धन्यवाद जी! आपका ऑर्डर किचन में जा रहा है।";
   }
 }
 

@@ -6,6 +6,23 @@ import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
 import { splitTextForPipelinedTTS } from "@/lib/mascot/normalizer";
 import { useAudioLipSync } from "@/lib/mascot-ui/useAudioLipSync";
+import {
+  AdaptiveBargeInDetector,
+  attachPcmCapture,
+  computeSpeechBandEnergyRatio,
+  concatFloat32Chunks,
+  createSpeechBandpassChain,
+  encodePcm16kHzWav,
+  MIN_VALID_SPEECH_PEAK_RMS,
+  MIN_VOICED_FRAME_MS,
+  PcmPreRollRingBuffer,
+  POST_TTS_ECHO_COOLDOWN_MS,
+  PRE_ROLL_SAMPLES,
+  TurnCancellationGuard,
+  VAD_MAX_UTTERANCE_MS,
+  VAD_SILENCE_STOP_MS,
+  type PcmCaptureHandle,
+} from "@/lib/mascot/voiceEngine";
 import type {
   MascotChatResponse,
   MascotErrorCode,
@@ -16,22 +33,27 @@ import type {
 import {
   cartItemsToMascotSnapshot,
   executeMascotToolCalls,
+  MASCOT_CLOSE_ITEM_EVENT,
   refreshDeliveryFeeFromLocation,
 } from "./MascotActionBridge";
+import { formatToolCallsAsActionPills } from "@/components/mascot/MascotChatHistory";
 import { useMascotStore, type CustomerFormField } from "./useMascotStore";
 
-// Tuned hands-free VAD constants matched verbatim with app/mascot-agent-test/page.tsx
-const VAD_SPEECH_THRESHOLD = 0.045; // Ignores laptop fans, clicks, faint background noise
-const VAD_TRIGGER_FRAMES = 4; // Require sustained speech before starting recorder
-const VAD_MIN_VOICED_FRAMES = 6; // Drop tiny coughs/bumps before calling STT
-const VAD_POST_TTS_COOLDOWN_MS = 650; // Prevent speaker echo from re-triggering mic
-const VAD_SILENCE_STOP_MS = 1100; // Natural mid-sentence pause tolerance
-const VAD_SHORT_UTT_GRACE_MS = 600; // Extra grace on short openers (<1.2s)
-const VAD_MIN_SPEECH_MS = 450;
-const VAD_MAX_UTTERANCE_MS = 18_000;
-const SPEECH_AUDIO_BITRATE = 32_000;
+// Tuned hands-free VAD constants backed by lib/mascot/voiceEngine.ts
+const BARGE_IN_SUSTAIN_MS = 140; // Instant human interrupt (<150ms) matched with voiceEngine.ts
+const VAD_POLL_INTERVAL_MS = 20; // Deterministic 20ms polling (never slowed by throttled rAF)
+const VAD_SHORT_UTT_GRACE_MS = 500; // Extra grace on short openers (<1.1s)
 const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
 const INACTIVITY_TIMEOUT_MS = 90_000;
+const SINGLE_CLIP_TTS_MAX_CHARS = 140; // Keep greetings & short 1-2 sentence replies as 1 seamless MP3
+const PLAYBACK_WATCHDOG_MS = 20_000; // Prevents isSpeakingTtsRef from ever sticking true
+// Tiny 1-sample silent WAV used once per page load inside a user gesture to unlock HTMLAudioElement autoplay
+const SILENT_UNLOCK_WAV =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+void BARGE_IN_SUSTAIN_MS;
+void POST_TTS_ECHO_COOLDOWN_MS;
+void MIN_VALID_SPEECH_PEAK_RMS;
+void MIN_VOICED_FRAME_MS;
 
 interface TurnContextOverrides {
   name?: string;
@@ -39,17 +61,8 @@ interface TurnContextOverrides {
   deliveryAddress?: string;
   hasDeliveryGps?: boolean;
   orderType?: MascotOrderType;
-}
-
-function pickRecorderMimeType(): string | undefined {
-  if (typeof MediaRecorder === "undefined") return undefined;
-  const candidates = [
-    "audio/webm;codecs=opus",
-    "audio/webm",
-    "audio/mp4",
-    "audio/ogg;codecs=opus",
-  ];
-  return candidates.find((type) => MediaRecorder.isTypeSupported(type));
+  inputSource?: "voice" | "text" | "chip";
+  hasSeenSummary?: boolean;
 }
 
 function buildInitialGreetingHindi(savedName: string): string {
@@ -75,8 +88,11 @@ export function useMascotSession() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const turnGenerationIdRef = useRef(0);
+  const bargeInStartedAtRef = useRef<number | null>(null);
 
-  // Continuous hands-free VAD refs (mirrors app/mascot-agent-test/page.tsx)
+  // Continuous hands-free VAD + PCM pre-roll refs backed by lib/mascot/voiceEngine.ts
   const liveVoiceRef = useRef(false);
   const isBusyRef = useRef(false);
   const isSpeakingTtsRef = useRef(false);
@@ -84,15 +100,22 @@ export function useMascotSession() {
   const streamRef = useRef<MediaStream | null>(null);
   const vadAudioCtxRef = useRef<AudioContext | null>(null);
   const vadAnalyserRef = useRef<AnalyserNode | null>(null);
-  const vadRafRef = useRef<number | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
+  const vadBandpassCleanupRef = useRef<(() => void) | null>(null);
+  const pcmCaptureRef = useRef<PcmCaptureHandle | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const preRollBufferRef = useRef(new PcmPreRollRingBuffer(PRE_ROLL_SAMPLES));
+  const utterancePcmRef = useRef<Float32Array[]>([]);
+  const bargeInDetectorRef = useRef(new AdaptiveBargeInDetector());
+  const turnGuardRef = useRef(new TurnCancellationGuard());
   const speechStartedAtRef = useRef<number | null>(null);
   const lastVoiceAtRef = useRef(0);
   const isRecordingUtteranceRef = useRef(false);
-  const triggerFramesRef = useRef(0);
-  const voicedFramesRef = useRef(0);
-  const ttsEndedAtRef = useRef(0);
+  const voicedFrameMsRef = useRef(0);
+  const peakRmsRef = useRef(0);
+  const lastMonitorAtRef = useRef(0);
+  const consecutiveEmptySttRef = useRef(0);
+  const audioUnlockedRef = useRef(false);
+  const wasInterruptedRef = useRef(false);
 
   const inactivityTimerRef = useRef<number | null>(null);
   const menuChipsLoadedRef = useRef(false);
@@ -101,34 +124,58 @@ export function useMascotSession() {
   const {
     mouthOpen,
     unlockAudioContext,
-    attachAudioElement,
+    attachAudioBlob,
     stopLipSync,
   } = useAudioLipSync();
 
-  // Keep showCustomerFormRef synced so VAD pauses politely while user types in the form
+  const isUserTypingInInput = useCallback((): boolean => {
+    if (typeof document === "undefined") return false;
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || (el as HTMLElement).isContentEditable;
+  }, []);
+
+  // Keep showCustomerFormRef synced (kept for metadata/UI; VAD only pauses when actively typing in an input)
   const showCustomerForm = useMascotStore((s) => s.showCustomerForm);
   useEffect(() => {
     showCustomerFormRef.current = showCustomerForm;
   }, [showCustomerForm]);
 
-  const stopTts = useCallback(() => {
-    if (ttsAbortRef.current) {
-      ttsAbortRef.current.abort();
-      ttsAbortRef.current = null;
-    }
-    const el = audioRef.current;
-    if (el) {
-      el.pause();
-      el.currentTime = 0;
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
-    }
-    isSpeakingTtsRef.current = false;
-    useMascotStore.getState().setSpeaking(false);
-    stopLipSync();
-  }, [stopLipSync]);
+  const stopTts = useCallback(
+    (isBargeIn = false) => {
+      turnGenerationIdRef.current = turnGuardRef.current.interrupt();
+      wasInterruptedRef.current = isBargeIn;
+      if (ttsAbortRef.current) {
+        ttsAbortRef.current.abort();
+        ttsAbortRef.current = null;
+      }
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+        chatAbortRef.current = null;
+      }
+      const el = audioRef.current;
+      if (el) {
+        el.pause();
+        el.currentTime = 0;
+        el.removeAttribute("src");
+        el.load();
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
+      isSpeakingTtsRef.current = false;
+      if (isBargeIn) {
+        bargeInDetectorRef.current.markBargeInTriggered();
+      } else {
+        bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
+      }
+      useMascotStore.getState().setSpeaking(false);
+      stopLipSync();
+    },
+    [stopLipSync]
+  );
 
   const clearInactivityTimer = useCallback(() => {
     if (inactivityTimerRef.current !== null) {
@@ -142,22 +189,19 @@ export function useMascotSession() {
       liveVoiceRef.current = false;
       isRecordingUtteranceRef.current = false;
       speechStartedAtRef.current = null;
-      triggerFramesRef.current = 0;
-      voicedFramesRef.current = 0;
+      utterancePcmRef.current = [];
+      preRollBufferRef.current.clear();
+      bargeInDetectorRef.current.reset();
+      turnGuardRef.current.setPhase("idle");
 
-      if (vadRafRef.current !== null) {
-        cancelAnimationFrame(vadRafRef.current);
-        vadRafRef.current = null;
+      if (vadTimerRef.current !== null) {
+        window.clearInterval(vadTimerRef.current);
+        vadTimerRef.current = null;
       }
-      if (recorderRef.current && recorderRef.current.state !== "inactive") {
-        try {
-          recorderRef.current.stop();
-        } catch {
-          // ignore
-        }
-      }
-      recorderRef.current = null;
-      chunksRef.current = [];
+      pcmCaptureRef.current?.cleanup();
+      pcmCaptureRef.current = null;
+      vadBandpassCleanupRef.current?.();
+      vadBandpassCleanupRef.current = null;
 
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -166,7 +210,7 @@ export function useMascotSession() {
       vadAudioCtxRef.current = null;
       vadAnalyserRef.current = null;
 
-      stopTts();
+      stopTts(false);
 
       const mascot = useMascotStore.getState();
       mascot.setRecording(false);
@@ -199,6 +243,7 @@ export function useMascotSession() {
   useEffect(() => {
     mountedRef.current = true;
     useMascotStore.getState().hydrateSavedName();
+    useMascotStore.getState().hydrateSessionFromStorage();
     return () => {
       mountedRef.current = false;
       clearInactivityTimer();
@@ -230,90 +275,213 @@ export function useMascotSession() {
     return res.blob();
   }, []);
 
-  const playBlobWithLipSync = useCallback(
-    async (blob: Blob, signal: AbortSignal): Promise<void> => {
-      const el = audioRef.current;
-      if (!el || signal.aborted || useMascotStore.getState().isMuted) return;
-
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
+  const primeAudioElement = useCallback(() => {
+    if (audioUnlockedRef.current) return;
+    const el = audioRef.current;
+    if (!el || isSpeakingTtsRef.current) return;
+    audioUnlockedRef.current = true;
+    try {
+      el.muted = false;
+      el.volume = 1.0;
+      const prevSrc = el.getAttribute("src");
+      if (!prevSrc) {
+        el.src = SILENT_UNLOCK_WAV;
+        const p = el.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            if (el.src === SILENT_UNLOCK_WAV) {
+              el.pause();
+              el.currentTime = 0;
+            }
+          }).catch(() => {
+            // Allow retry on next user gesture if browser denied playback
+            audioUnlockedRef.current = false;
+          });
+        }
       }
+    } catch {
+      audioUnlockedRef.current = false;
+    }
+  }, []);
+
+  const playBlobWithLipSync = useCallback(
+    async (blob: Blob, signal: AbortSignal, genId?: number): Promise<void> => {
+      const el = audioRef.current;
+      if (
+        !el ||
+        signal.aborted ||
+        useMascotStore.getState().isMuted ||
+        (genId !== undefined && !turnGuardRef.current.canPlayTts(genId))
+      ) {
+        return;
+      }
+
+      const prevUrl = audioUrlRef.current;
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       el.src = url;
+      el.load();
       el.currentTime = 0;
+      el.muted = false;
+      el.volume = 1.0;
+      if (prevUrl && prevUrl !== url) {
+        URL.revokeObjectURL(prevUrl);
+      }
 
       isSpeakingTtsRef.current = true;
+      turnGuardRef.current.setPhase("speaking");
+      bargeInDetectorRef.current.armPlayback(Date.now());
       useMascotStore.getState().setSpeaking(true);
 
       await new Promise<void>((resolvePlay) => {
-        const finish = () => {
-          el.removeEventListener("ended", finish);
-          el.removeEventListener("error", finish);
+        let settled = false;
+        let watchdog: number | null = null;
+        const finish = (naturalEnd: boolean) => {
+          if (settled) return;
+          settled = true;
+          if (watchdog !== null) {
+            window.clearTimeout(watchdog);
+            watchdog = null;
+          }
+          el.removeEventListener("ended", onEnded);
+          el.removeEventListener("error", onError);
           signal.removeEventListener("abort", onAbort);
+          if (naturalEnd) {
+            bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
+          }
           stopLipSync();
           resolvePlay();
         };
+        const onEnded = () => finish(true);
+        const onError = () => {
+          console.warn("[Mascot TTS] HTMLAudioElement error during playback:", el.error);
+          finish(false);
+        };
         const onAbort = () => {
           el.pause();
-          finish();
+          el.currentTime = 0;
+          el.removeAttribute("src");
+          el.load();
+          finish(false);
         };
-        el.addEventListener("ended", finish);
-        el.addEventListener("error", finish);
+        watchdog = window.setTimeout(() => {
+          console.warn("[Mascot TTS] Playback watchdog expired; releasing speaking lock.");
+          el.pause();
+          finish(false);
+        }, PLAYBACK_WATCHDOG_MS);
+        el.addEventListener("ended", onEnded);
+        el.addEventListener("error", onError);
         signal.addEventListener("abort", onAbort, { once: true });
 
         el.play()
           .then(() => {
-            if (!signal.aborted) {
-              void attachAudioElement(el);
+            audioUnlockedRef.current = true;
+            if (!signal.aborted && !settled) {
+              bargeInDetectorRef.current.armPlayback(Date.now());
+              void attachAudioBlob(el, blob);
             }
           })
-          .catch(finish);
+          .catch((playErr) => {
+            if (playErr?.name !== "AbortError") {
+              console.warn("[Mascot TTS] Audio playback blocked or failed:", playErr);
+            }
+            finish(false);
+          });
       });
     },
-    [attachAudioElement, stopLipSync]
+    [attachAudioBlob, stopLipSync]
   );
 
   const speakHindi = useCallback(
-    async (text: string) => {
+    async (text: string, expectedGenId?: number) => {
       if (useMascotStore.getState().isMuted || !text.trim()) return;
-      stopTts();
+      // NEVER interrupt the user while they are actively speaking!
+      if (
+        isRecordingUtteranceRef.current ||
+        useMascotStore.getState().isUserSpeaking ||
+        turnGuardRef.current.phase === "user_speaking"
+      ) {
+        return;
+      }
+      if (expectedGenId !== undefined && !turnGuardRef.current.isCurrentTurn(expectedGenId)) {
+        return;
+      }
+
+      if (ttsAbortRef.current) {
+        ttsAbortRef.current.abort();
+        ttsAbortRef.current = null;
+      }
+      const genId = expectedGenId ?? turnGenerationIdRef.current;
       const abortCtrl = new AbortController();
       ttsAbortRef.current = abortCtrl;
 
-      const chunks = splitTextForPipelinedTTS(text);
-      if (chunks.length === 0) return;
+      const trimmed = text.trim();
+      const rawChunks = splitTextForPipelinedTTS(trimmed);
+      if (rawChunks.length === 0) return;
+      // Keep ALL greetings & short replies as 1 seamless MP3 so cache hits 100%
+      // and playback never cuts off after a short opener like "नमस्ते!".
+      const chunks =
+        trimmed.length <= SINGLE_CLIP_TTS_MAX_CHARS || (rawChunks[0]?.length ?? 0) < 18
+          ? [trimmed]
+          : rawChunks;
 
       isSpeakingTtsRef.current = true;
+      turnGuardRef.current.setPhase("speaking");
       useMascotStore.getState().setSpeaking(true);
 
       try {
+        // Attach .catch immediately so aborting mid-playback never raises an unhandled AbortError
         const chunkPromises = chunks.map((chunk) =>
-          fetchTtsBlob(chunk, abortCtrl.signal)
+          fetchTtsBlob(chunk, abortCtrl.signal).catch((err) => {
+            if (!abortCtrl.signal.aborted && err?.name !== "AbortError") {
+              console.warn("[Mascot TTS] Synthesis request failed:", err);
+            }
+            return null;
+          })
         );
         const firstBlob = await chunkPromises[0];
-        if (!abortCtrl.signal.aborted && firstBlob) {
-          await playBlobWithLipSync(firstBlob, abortCtrl.signal);
+        if (
+          !abortCtrl.signal.aborted &&
+          turnGuardRef.current.canPlayTts(genId) &&
+          !isRecordingUtteranceRef.current &&
+          firstBlob
+        ) {
+          await playBlobWithLipSync(firstBlob, abortCtrl.signal, genId);
         }
-        if (chunkPromises.length > 1 && !abortCtrl.signal.aborted) {
+        if (
+          chunkPromises.length > 1 &&
+          !abortCtrl.signal.aborted &&
+          turnGuardRef.current.canPlayTts(genId) &&
+          !isRecordingUtteranceRef.current
+        ) {
           const secondBlob = await chunkPromises[1];
-          if (!abortCtrl.signal.aborted && secondBlob) {
-            await playBlobWithLipSync(secondBlob, abortCtrl.signal);
+          if (
+            !abortCtrl.signal.aborted &&
+            turnGuardRef.current.canPlayTts(genId) &&
+            !isRecordingUtteranceRef.current &&
+            secondBlob
+          ) {
+            await playBlobWithLipSync(secondBlob, abortCtrl.signal, genId);
           }
         }
       } catch {
         // Non-fatal: caption text is already visible even if TTS fails or quota hits
       } finally {
-        isSpeakingTtsRef.current = false;
-        ttsEndedAtRef.current = Date.now();
-        triggerFramesRef.current = 0;
-        useMascotStore.getState().setSpeaking(false);
+        if (genId === turnGenerationIdRef.current) {
+          isSpeakingTtsRef.current = false;
+          if (!wasInterruptedRef.current) {
+            bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
+            turnGuardRef.current.setPhase(liveVoiceRef.current ? "listening" : "idle");
+          }
+          wasInterruptedRef.current = false;
+          useMascotStore.getState().setSpeaking(false);
+        }
         if (ttsAbortRef.current === abortCtrl) {
           ttsAbortRef.current = null;
         }
       }
     },
-    [fetchTtsBlob, playBlobWithLipSync, stopTts]
+    [fetchTtsBlob, playBlobWithLipSync]
   );
 
   const loadDynamicInitialChips = useCallback(async () => {
@@ -395,6 +563,14 @@ export function useMascotSession() {
       mascot.setError(null, null);
       mascot.setUserTranscript(clean);
       mascot.setLastUserTranscript(clean);
+      const userTimeLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      mascot.appendMessage({
+        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: "user",
+        text: clean,
+        timestamp: userTimeLabel,
+        inputSource: overrides?.inputSource ?? "voice",
+      });
       isBusyRef.current = true;
       mascot.setBusy(true);
       mascot.setMood("thinking");
@@ -410,15 +586,26 @@ export function useMascotSession() {
       ).trim();
       const effectiveGps = overrides?.hasDeliveryGps ?? Boolean(locationState.coordinates);
 
+      const genId = turnGenerationIdRef.current;
+      const chatAbort = new AbortController();
+      chatAbortRef.current = chatAbort;
       try {
         const res = await fetch("/api/mascot/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: chatAbort.signal,
           body: JSON.stringify({
             sessionId: mascot.sessionId,
             transcript: clean,
+            inputSource: overrides?.inputSource ?? "voice",
             history: mascot.history.slice(-12),
             cartSnapshot: cartItemsToMascotSnapshot(cartItems),
+            ...(mascot.confirmationToken ? { confirmationToken: mascot.confirmationToken } : {}),
+            ...(mascot.customizationQueue.length > 0
+              ? { customizationQueue: mascot.customizationQueue }
+              : {}),
+            ...(mascot.workingMemory ? { workingMemory: mascot.workingMemory } : {}),
+            ...(mascot.checkoutFlow ? { checkoutFlow: mascot.checkoutFlow } : {}),
             customerContext: {
               ...(effectiveName ? { savedName: mascot.savedName || effectiveName, name: effectiveName } : {}),
               ...(effectivePhone ? { phone: effectivePhone } : {}),
@@ -426,11 +613,14 @@ export function useMascotSession() {
               ...(effectiveOrderType ? { orderType: effectiveOrderType } : {}),
               hasDeliveryGps: effectiveGps,
               currentPage: pathname || "/",
-              hasSeenSummary: mascot.hasSeenSummary,
+              hasSeenSummary: overrides?.hasSeenSummary ?? mascot.hasSeenSummary,
             },
           }),
         });
 
+        if (genId !== turnGenerationIdRef.current || chatAbort.signal.aborted) {
+          return;
+        }
         const serverState = res.headers.get("x-mascot-state");
         const serverSeen = res.headers.get("x-mascot-has-seen-summary");
         const serverPayment = res.headers.get("x-mascot-payment-method");
@@ -475,6 +665,147 @@ export function useMascotSession() {
         mascot.setMascotReply(displayText);
         mascot.appendHistory(clean, displayText);
         if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
+        if (data.confirmationToken) mascot.setConfirmationToken(data.confirmationToken);
+        if (data.customizationQueue) {
+          let nextQueue = data.customizationQueue;
+          // Belt-and-suspenders: if removeFromCart / replaceCartItem removed a cart item on this turn,
+          // strip its matching green "completed" card immediately so it can NEVER linger!
+          const preCartItems = useCartStore.getState().items;
+          const removedIds = new Set<string>();
+          for (const tc of data.toolCalls ?? []) {
+            if (tc.name === "removeFromCart") {
+              const found = preCartItems.find((i) => i.id === tc.args.cartItemId);
+              if (found) removedIds.add(found.menuItemId);
+            } else if (tc.name === "replaceCartItem") {
+              const found = preCartItems.find((i) => i.id === tc.args.oldCartItemId);
+              if (found) removedIds.add(found.menuItemId);
+            }
+          }
+          if (removedIds.size > 0 && nextQueue.length > 0) {
+            nextQueue = nextQueue.filter((q) => {
+              if (q.status === "completed" && removedIds.has(q.menuItemId)) {
+                removedIds.delete(q.menuItemId);
+                return false;
+              }
+              return true;
+            });
+          }
+          // Belt-and-suspenders: keep card add-ons & price in sync on modifyCartItemAddOns
+          // so a removed topping (e.g. Jalapeno) NEVER stays shown on a card!
+          const modifyCalls = (data.toolCalls ?? []).filter(
+            (tc): tc is Extract<typeof tc, { name: "modifyCartItemAddOns" }> =>
+              tc.name === "modifyCartItemAddOns"
+          );
+          if (modifyCalls.length > 0 && nextQueue.length > 0) {
+            nextQueue = nextQueue.map((card) => {
+              const matching = modifyCalls.filter((mc) => {
+                if (mc.args.menuItemId && mc.args.menuItemId === card.menuItemId) return true;
+                const line = mc.args.cartItemId
+                  ? preCartItems.find((i) => i.id === mc.args.cartItemId)
+                  : undefined;
+                return Boolean(line && line.menuItemId === card.menuItemId);
+              });
+              if (matching.length === 0) return card;
+              let updatedAddOns = [...card.selectedAddOns];
+              for (const mc of matching) {
+                for (const op of mc.args.operations) {
+                  const idx = updatedAddOns.findIndex((a) => a.addOnId === op.addOnId);
+                  if (op.action === "remove") {
+                    if (idx >= 0) {
+                      const rem =
+                        op.quantity !== undefined
+                          ? updatedAddOns[idx]!.quantity - op.quantity
+                          : 0;
+                      if (rem <= 0) updatedAddOns.splice(idx, 1);
+                      else {
+                        updatedAddOns[idx] = {
+                          ...updatedAddOns[idx]!,
+                          quantity: rem,
+                          lineTotal: updatedAddOns[idx]!.unitPrice * rem,
+                        };
+                      }
+                    }
+                  } else if (op.action === "add") {
+                    const addQty = Math.max(1, op.quantity ?? 1);
+                    if (idx >= 0) {
+                      const qty = Math.min(5, updatedAddOns[idx]!.quantity + addQty);
+                      updatedAddOns[idx] = {
+                        ...updatedAddOns[idx]!,
+                        quantity: qty,
+                        lineTotal: updatedAddOns[idx]!.unitPrice * qty,
+                      };
+                    } else if (op.name && typeof op.price === "number") {
+                      updatedAddOns.push({
+                        addOnId: op.addOnId,
+                        name: op.name,
+                        quantity: Math.min(5, addQty),
+                        unitPrice: op.price,
+                        lineTotal: op.price * Math.min(5, addQty),
+                      });
+                    }
+                  } else if (op.action === "set_quantity") {
+                    const qty = Math.min(5, Math.max(0, op.quantity ?? 0));
+                    if (qty === 0) {
+                      if (idx >= 0) updatedAddOns.splice(idx, 1);
+                    } else if (idx >= 0) {
+                      updatedAddOns[idx] = {
+                        ...updatedAddOns[idx]!,
+                        quantity: qty,
+                        lineTotal: updatedAddOns[idx]!.unitPrice * qty,
+                      };
+                    }
+                  }
+                }
+              }
+              const varPrice =
+                card.availableVariants.find((v) => v.id === card.selectedVariantId)?.fullPrice ??
+                card.authoritativeUnitPrice;
+              const addOnSum = updatedAddOns.reduce((s, a) => s + a.lineTotal, 0);
+              const unitPrice = varPrice + addOnSum;
+              return {
+                ...card,
+                selectedAddOns: updatedAddOns,
+                authoritativeUnitPrice: unitPrice,
+                authoritativeLineTotal: unitPrice * card.itemQuantity,
+              };
+            });
+          }
+          mascot.setCustomizationQueue(nextQueue);
+          if (nextQueue.length > 0 && typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
+          }
+        }
+        if (data.workingMemory) mascot.setWorkingMemory(data.workingMemory);
+        if (data.checkoutFlow) {
+          mascot.setCheckoutFlow(data.checkoutFlow);
+          if (data.checkoutFlow.paymentMethod) {
+            mascot.setPaymentMethod(data.checkoutFlow.paymentMethod);
+          }
+          if (data.checkoutFlow.orderTypeConfirmed && data.checkoutFlow.orderType) {
+            mascot.setOrderType(data.checkoutFlow.orderType);
+          }
+          if (!data.checkoutFlow.hasSeenSummary && !data.toolCalls?.some((t) => t.name === "showOrderSummary")) {
+            mascot.setShowSummaryCard(false);
+          }
+          // Collapse the full customer form once details are captured (payment step or summary)
+          // so the user sees the bot's payment question & a compact 1-line summary bar instead!
+          if (data.checkoutFlow.customerInfoCollected && !wantsCustomerModal) {
+            mascot.setShowCustomerForm(false);
+          }
+        }
+        const guardrailHdr = res.headers.get("x-mascot-validation-error");
+        mascot.appendMessage({
+          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          role: "assistant",
+          text: displayText,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          actionPills: formatToolCallsAsActionPills(
+            data.toolCalls ?? [],
+            data.workingMemory?.lastCartMutation?.oldItemName
+          ),
+          ...(guardrailHdr ? { guardrailNotice: guardrailHdr } : {}),
+        });
+        mascot.persistSessionToStorage();
         if (typeof data.needsConfirmation === "boolean") {
           mascot.setNeedsConfirmation(data.needsConfirmation);
         }
@@ -518,11 +849,15 @@ export function useMascotSession() {
 
         if (serverState === "ORDER_SUBMITTED") {
           // Server-side dry-run completion returns X-Mascot-State: ORDER_SUBMITTED with toolCalls: []
-          const matchedOrder = displayText.match(/TEST-\d{6}\d+/i)?.[0] ?? "TEST-ORDER";
+          const matchedOrder =
+            data.dryRunOrderNumber ||
+            displayText.match(/TEST-\d{6}\d+/i)?.[0] ||
+            "TEST-ORDER";
           useCartStore.getState().clearCart();
           mascot.setDryRunOrderNumber(matchedOrder);
           mascot.setNeedsConfirmation(false);
           mascot.setConfirmationToken(null);
+          mascot.setCustomizationQueue([]);
           mascot.setShowCustomerForm(false);
           mascot.setShowSummaryCard(false);
           mascot.setMood("order_confirmed");
@@ -540,14 +875,18 @@ export function useMascotSession() {
           }
         }
 
+        if (genId !== turnGenerationIdRef.current) return;
         mascot.setMood(data.mood ?? "speaking");
-        await speakHindi(replyHindi);
+        await speakHindi(replyHindi, genId);
 
         // Automatically reopen listening indicator when Live Voice mode is active
         if (liveVoiceRef.current && mountedRef.current) {
           useMascotStore.getState().setMood("listening");
         }
       } catch (err) {
+        if (chatAbort.signal.aborted || genId !== turnGenerationIdRef.current) {
+          return;
+        }
         const msg =
           err instanceof Error ? err.message : "Network error while contacting mascot.";
         mascot.setMood("error_offline");
@@ -598,8 +937,14 @@ export function useMascotSession() {
         }
 
         if (sttData.empty || !sttData.transcript?.trim()) {
+          consecutiveEmptySttRef.current += 1;
           if (liveVoiceRef.current) {
             useMascotStore.getState().setMood("listening");
+            if (consecutiveEmptySttRef.current >= 2) {
+              useMascotStore.getState().setMascotReply(
+                "आवाज़ थोड़ी धीमी आई — थोड़ा पास से बोलिए या नीचे टाइप करें।"
+              );
+            }
           } else {
             useMascotStore.getState().setMood("confused");
             useMascotStore.getState().setMascotReply(
@@ -608,6 +953,7 @@ export function useMascotSession() {
           }
           return;
         }
+        consecutiveEmptySttRef.current = 0;
 
         isBusyRef.current = false;
         await runChatTurn(sttData.transcript);
@@ -633,75 +979,71 @@ export function useMascotSession() {
     [runChatTurn]
   );
 
-  const beginUtteranceRecording = useCallback(() => {
-    const stream = streamRef.current;
-    if (!stream || isRecordingUtteranceRef.current || !liveVoiceRef.current) return;
+  const beginUtteranceRecording = useCallback(
+    (initialRms: number) => {
+      if (isRecordingUtteranceRef.current || !liveVoiceRef.current) return;
+      // Pre-load the rolling 450ms PCM ring buffer so the interrupting word ("Ruko"/"Nahi") is NEVER clipped!
+      const preRoll = preRollBufferRef.current.snapshot();
+      utterancePcmRef.current = preRoll.length > 0 ? [preRoll] : [];
+      preRollBufferRef.current.clear();
 
-    chunksRef.current = [];
-    const mimeType = pickRecorderMimeType();
-    let recorder: MediaRecorder;
-    try {
-      recorder = mimeType
-        ? new MediaRecorder(stream, {
-            mimeType,
-            audioBitsPerSecond: SPEECH_AUDIO_BITRATE,
-          })
-        : new MediaRecorder(stream, { audioBitsPerSecond: SPEECH_AUDIO_BITRATE });
-    } catch {
-      recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const startedAt = Date.now();
+      speechStartedAtRef.current = startedAt;
+      lastVoiceAtRef.current = startedAt;
+      voicedFrameMsRef.current = 80; // onset sustain already elapsed
+      peakRmsRef.current = initialRms;
+      lastMonitorAtRef.current = startedAt;
+      isRecordingUtteranceRef.current = true;
+      turnGuardRef.current.setPhase("user_speaking");
+      useMascotStore.getState().setUserSpeaking(true);
+      useMascotStore.getState().setMood("listening");
+      bumpInactivityTimer();
+    },
+    [bumpInactivityTimer]
+  );
+
+  const finishPcmUtterance = useCallback(() => {
+    if (!isRecordingUtteranceRef.current) return;
+    const startedAt = speechStartedAtRef.current ?? Date.now();
+    const durationMs = Date.now() - startedAt;
+    const voicedFrameMs = voicedFrameMsRef.current;
+    const peakRms = peakRmsRef.current;
+    const chunks = utterancePcmRef.current;
+    utterancePcmRef.current = [];
+    isRecordingUtteranceRef.current = false;
+    speechStartedAtRef.current = null;
+    voicedFrameMsRef.current = 0;
+    peakRmsRef.current = 0;
+    turnGuardRef.current.setPhase(liveVoiceRef.current ? "listening" : "idle");
+    useMascotStore.getState().setUserSpeaking(false);
+
+    if (!liveVoiceRef.current || chunks.length === 0) return;
+    // Reject clicks, coughs, and low-energy silence silently before calling /api/mascot/stt
+    if (
+      durationMs < 250 ||
+      voicedFrameMs < MIN_VOICED_FRAME_MS ||
+      peakRms < MIN_VALID_SPEECH_PEAK_RMS
+    ) {
+      return;
     }
 
-    const startedAt = Date.now();
-    speechStartedAtRef.current = startedAt;
-    lastVoiceAtRef.current = startedAt;
-    voicedFramesRef.current = VAD_TRIGGER_FRAMES;
-    isRecordingUtteranceRef.current = true;
-    useMascotStore.getState().setUserSpeaking(true);
-    useMascotStore.getState().setMood("listening");
-    bumpInactivityTimer();
-
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
-    };
-
-    recorder.onstop = () => {
-      const durationMs = Date.now() - startedAt;
-      const voicedFrames = voicedFramesRef.current;
-      isRecordingUtteranceRef.current = false;
-      speechStartedAtRef.current = null;
-      triggerFramesRef.current = 0;
-      voicedFramesRef.current = 0;
-      useMascotStore.getState().setUserSpeaking(false);
-
-      const captured = [...chunksRef.current];
-      chunksRef.current = [];
-
-      if (!liveVoiceRef.current || captured.length === 0) return;
-      if (durationMs < VAD_MIN_SPEECH_MS || voicedFrames < VAD_MIN_VOICED_FRAMES) {
-        return; // Ignore tiny coughs / bumps / fans
-      }
-
-      const actualType = recorder.mimeType || mimeType || "audio/webm";
-      const blob = new Blob(captured, { type: actualType });
-      if (blob.size === 0) return;
-      if (blob.size > MAX_AUDIO_BYTES) {
-        useMascotStore.getState().setError("AUDIO_TOO_LONG", "Audio clip exceeded 5 MB.");
-        return;
-      }
-
-      void transcribeAndRespond(blob, durationMs, actualType);
-    };
-
-    recorderRef.current = recorder;
-    recorder.start();
-  }, [bumpInactivityTimer, transcribeAndRespond]);
+    const pcm = concatFloat32Chunks(chunks);
+    if (pcm.length === 0) return;
+    const wavBuffer = encodePcm16kHzWav(pcm);
+    const wavBlob = new Blob([wavBuffer], { type: "audio/wav" });
+    if (wavBlob.size > MAX_AUDIO_BYTES) {
+      useMascotStore.getState().setError("AUDIO_TOO_LONG", "Audio clip exceeded 5 MB.");
+      return;
+    }
+    const approxDurationMs = Math.max(durationMs, Math.round((pcm.length / 16_000) * 1000));
+    turnGuardRef.current.setPhase("thinking");
+    void transcribeAndRespond(wavBlob, approxDurationMs, "audio/wav");
+  }, [transcribeAndRespond]);
 
   const startLiveVoice = useCallback(async () => {
     void unlockAudioContext();
     bumpInactivityTimer();
-    stopTts();
+    stopTts(false);
     const mascot = useMascotStore.getState();
     mascot.setError(null, null);
 
@@ -718,6 +1060,7 @@ export function useMascotSession() {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         },
       });
       if (!useMascotStore.getState().isOpen) {
@@ -734,74 +1077,94 @@ export function useMascotSession() {
         await audioCtx.resume().catch(() => {});
       }
       const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      source.connect(analyser);
+      const { analyser, cleanup: cleanupBandpass } = createSpeechBandpassChain(audioCtx, source);
+      vadBandpassCleanupRef.current = cleanupBandpass;
+
+      // Rolling 450ms PCM capture (AudioWorklet with automatic ScriptProcessorNode fallback)
+      const pcmHandle = await attachPcmCapture(audioCtx, source, (frame16k) => {
+        if (isRecordingUtteranceRef.current) {
+          utterancePcmRef.current.push(frame16k);
+        } else {
+          preRollBufferRef.current.push(frame16k);
+        }
+      });
+      pcmCaptureRef.current = pcmHandle;
 
       vadAudioCtxRef.current = audioCtx;
       vadAnalyserRef.current = analyser;
       liveVoiceRef.current = true;
+      lastMonitorAtRef.current = Date.now();
+      turnGuardRef.current.setPhase("listening");
       mascot.setRecording(true);
       mascot.setUserSpeaking(false);
       mascot.setMood("listening");
 
-      const dataArray = new Uint8Array(analyser.fftSize);
+      const timeData = new Uint8Array(analyser.fftSize);
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
 
-      const monitorLoop = () => {
+      vadTimerRef.current = window.setInterval(() => {
         if (!liveVoiceRef.current || !vadAnalyserRef.current) return;
 
-        vadAnalyserRef.current.getByteTimeDomainData(dataArray);
+        vadAnalyserRef.current.getByteTimeDomainData(timeData);
+        vadAnalyserRef.current.getByteFrequencyData(freqData);
         let sumSq = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          const normalized = (dataArray[i]! - 128) / 128;
+        for (let i = 0; i < timeData.length; i++) {
+          const normalized = (timeData[i]! - 128) / 128;
           sumSq += normalized * normalized;
         }
-        const rms = Math.sqrt(sumSq / dataArray.length);
+        const rms = Math.sqrt(sumSq / timeData.length);
+        const speechBandRatio = computeSpeechBandEnergyRatio(
+          freqData,
+          audioCtx.sampleRate,
+          analyser.fftSize
+        );
         const now = Date.now();
-        const inEchoCooldown = now - ttsEndedAtRef.current < VAD_POST_TTS_COOLDOWN_MS;
+        const frameDeltaMs = Math.min(100, Math.max(1, now - (lastMonitorAtRef.current || now)));
+        lastMonitorAtRef.current = now;
 
-        // Only listen for new speech while NOT busy, NOT playing TTS, NOT in echo cooldown, and form closed
-        if (
-          !isBusyRef.current &&
-          !isSpeakingTtsRef.current &&
-          !inEchoCooldown &&
-          !showCustomerFormRef.current
-        ) {
-          if (rms > VAD_SPEECH_THRESHOLD) {
+        // Pause politely ONLY while the user has focused a text input/textarea to type manually
+        if (isUserTypingInInput()) return;
+
+        // Track active utterance silence endpoint
+        if (isRecordingUtteranceRef.current) {
+          if (rms > bargeInDetectorRef.current.idleThreshold) {
             lastVoiceAtRef.current = now;
-            if (!isRecordingUtteranceRef.current) {
-              triggerFramesRef.current += 1;
-              if (triggerFramesRef.current >= VAD_TRIGGER_FRAMES) {
-                triggerFramesRef.current = 0;
-                beginUtteranceRecording();
-              }
-            } else {
-              voicedFramesRef.current += 1;
-            }
+            voicedFrameMsRef.current += frameDeltaMs;
+            if (rms > peakRmsRef.current) peakRmsRef.current = rms;
           } else {
-            triggerFramesRef.current = 0;
-            if (isRecordingUtteranceRef.current) {
-              const silentFor = now - lastVoiceAtRef.current;
-              const totalFor = now - (speechStartedAtRef.current ?? now);
-              const adaptiveStopMs =
-                totalFor < 1200
-                  ? VAD_SILENCE_STOP_MS + VAD_SHORT_UTT_GRACE_MS
-                  : VAD_SILENCE_STOP_MS;
-              if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
-                if (recorderRef.current && recorderRef.current.state !== "inactive") {
-                  recorderRef.current.stop();
-                }
-              }
+            const silentFor = now - lastVoiceAtRef.current;
+            const totalFor = now - (speechStartedAtRef.current ?? now);
+            const adaptiveStopMs =
+              totalFor < 1100
+                ? VAD_SILENCE_STOP_MS + VAD_SHORT_UTT_GRACE_MS
+                : VAD_SILENCE_STOP_MS;
+            if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
+              finishPcmUtterance();
             }
           }
-        } else {
-          triggerFramesRef.current = 0;
+          return;
         }
 
-        vadRafRef.current = requestAnimationFrame(monitorLoop);
-      };
+        const event = bargeInDetectorRef.current.step({
+          rms,
+          frameMs: frameDeltaMs,
+          nowMs: now,
+          isSpeaking: isSpeakingTtsRef.current,
+          isRecording: isRecordingUtteranceRef.current,
+          isBusy: isBusyRef.current,
+          speechBandRatio,
+        });
 
-      vadRafRef.current = requestAnimationFrame(monitorLoop);
+        if (event === "trigger_barge_in") {
+          // Atomic <150ms interrupt: kill TTS/audio/fetches, 0ms cooldown, preserve 450ms pre-roll!
+          stopTts(true);
+          isBusyRef.current = false;
+          useMascotStore.getState().setBusy(false);
+          beginUtteranceRecording(rms);
+        } else if (event === "start_idle") {
+          beginUtteranceRecording(rms);
+        }
+      }, VAD_POLL_INTERVAL_MS);
     } catch {
       stopLiveVoice("error_offline");
       useMascotStore.getState().setError("MIC_PERMISSION_DENIED", "Microphone permission denied.");
@@ -809,9 +1172,18 @@ export function useMascotSession() {
         "माइक की अनुमति नहीं मिली — ब्राउज़र सेटिंग में allow करें या नीचे टाइप करें।"
       );
     }
-  }, [beginUtteranceRecording, bumpInactivityTimer, stopLiveVoice, stopTts, unlockAudioContext]);
+  }, [
+    beginUtteranceRecording,
+    bumpInactivityTimer,
+    finishPcmUtterance,
+    isUserTypingInInput,
+    stopLiveVoice,
+    stopTts,
+    unlockAudioContext,
+  ]);
 
   const toggleRecord = useCallback(async () => {
+    primeAudioElement();
     void unlockAudioContext();
     bumpInactivityTimer();
     if (liveVoiceRef.current) {
@@ -819,9 +1191,10 @@ export function useMascotSession() {
       return;
     }
     await startLiveVoice();
-  }, [bumpInactivityTimer, startLiveVoice, stopLiveVoice, unlockAudioContext]);
+  }, [bumpInactivityTimer, primeAudioElement, startLiveVoice, stopLiveVoice, unlockAudioContext]);
 
   const openMascot = useCallback(() => {
+    primeAudioElement();
     void unlockAudioContext();
     const mascot = useMascotStore.getState();
     mascot.hydrateSavedName();
@@ -839,7 +1212,7 @@ export function useMascotSession() {
       mascot.setMascotReply(greeting);
       void speakHindi(greeting);
     }
-  }, [bumpInactivityTimer, loadDynamicInitialChips, speakHindi, unlockAudioContext]);
+  }, [bumpInactivityTimer, loadDynamicInitialChips, primeAudioElement, speakHindi, unlockAudioContext]);
 
   const closeMascot = useCallback(() => {
     clearInactivityTimer();
@@ -893,6 +1266,11 @@ export function useMascotSession() {
 
     if (cleanName) mascot.setCustomerName(cleanName, true);
     mascot.setError(null, null);
+    // Collapse the big form immediately and blur focused input so Live Voice resumes right away!
+    mascot.setShowCustomerForm(false);
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
 
     const parts = [
       cleanName ? `Mera naam ${cleanName} hai` : "",
@@ -941,6 +1319,7 @@ export function useMascotSession() {
       deliveryAddress: mascot.deliveryAddress || useLocationStore.getState().address || undefined,
       hasDeliveryGps: Boolean(useLocationStore.getState().coordinates),
       orderType: mascot.orderType,
+      hasSeenSummary: true,
     });
   }, [bumpInactivityTimer, runChatTurn, unlockAudioContext]);
 
@@ -953,18 +1332,20 @@ export function useMascotSession() {
 
   const handleSelectChip = useCallback(
     (chip: MascotQuickChip) => {
+      primeAudioElement();
       void unlockAudioContext();
-      void runChatTurn(chip.value);
+      void runChatTurn(chip.value, { inputSource: "chip" });
     },
-    [runChatTurn, unlockAudioContext]
+    [primeAudioElement, runChatTurn, unlockAudioContext]
   );
 
   const handleSubmitText = useCallback(
     (text: string) => {
+      primeAudioElement();
       void unlockAudioContext();
-      void runChatTurn(text);
+      void runChatTurn(text, { inputSource: "text" });
     },
-    [runChatTurn, unlockAudioContext]
+    [primeAudioElement, runChatTurn, unlockAudioContext]
   );
 
   return {

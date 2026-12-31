@@ -381,3 +381,28 @@ export function splitTextForPipelinedTTS(text: string): string[] {
   }
   return [first, rest];
 }
+
+const CONFIRM_NEGATIVE_OR_EDIT_REGEX =
+  /(?:\b(?:nahi|nahin|nhi|no|not|nope|mat|ruko|wait|stop|hold|change|edit|galat|wrong|hata|remove|delete|cancel|add|ek\s+aur|kitna|kitne|why|what|how|maybe|baad)\b|नहीं|मत|रुको|गलत|हटा|कैंसल|बदल|कितना|कितने|एक\s+और|\?)/i;
+
+const CONFIRM_AFFIRMATIVE_PATTERNS: readonly RegExp[] = [
+  /^(?:yes|yeah|yep|yup|sure|ok|okay|done|confirm|confirmed|proceed|finalize|book\s+it|go\s+ahead)$/i,
+  /\b(?:yes\s*,?\s*confirm(?:\s+and\s+place(?:\s+my)?\s+order)?|confirm\s+(?:it|order|my\s+order|and\s+place)|place\s+(?:my\s+)?order|go\s+ahead|okay\s+place\s+it|ok\s+confirm|done\s*,?\s*(?:go\s+ahead|proceed)|please\s+proceed)\b/i,
+  /\b(?:haan|han|haanji|haan\s+ji|bilkul)(?:\s+(?:bhai|ji|confirm|kar\s+do|order\s+kar\s+do|place\s+kar\s+do|bhej\s+do|laga\s+do|book\s+kar\s+do|final\s+kar\s+do|sab\s+sahi\s+hai|theek\s+hai))?\b/i,
+  /\b(?:confirm\s+kar\s+do|order\s+kar\s+do|order\s+place\s+kar\s+do|place\s+kar\s+do|kar\s+do|laga\s+do|book\s+kar\s+do|final\s+kar\s+do|theek\s+hai\s+kar\s+do|bhej\s+do)\b/i,
+  /(?:हाँ|हां|हांजी|बिल्कुल|डन|ऑर्डर\s+कर\s+दो|कन्फ़र्म\s+कर\s+दो|कन्फर्म\s+कर\s+दो|बुक\s+कर\s+दो|भेज\s+दो|लगा\s+दो|कर\s+दो|फाइनल\s+कर\s+दो)/i,
+];
+
+/**
+ * Broad natural English / Hindi / Hinglish confirmation classifier for FINAL_SUMMARY.
+ * Returns FALSE immediately if ANY negation, hesitation, question, or edit cue is present.
+ */
+export function isNaturalOrderConfirmation(rawText: string): boolean {
+  const clean = (rawText ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/[!.,।]+$/g, "")
+    .trim();
+  if (!clean) return false;
+  if (CONFIRM_NEGATIVE_OR_EDIT_REGEX.test(clean)) return false;
+  return CONFIRM_AFFIRMATIVE_PATTERNS.some((re) => re.test(clean));
+}

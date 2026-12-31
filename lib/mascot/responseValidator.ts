@@ -1,6 +1,7 @@
 import { buildISTGreetingReply } from "./greetingCache";
 import type { LiveMenuContext } from "./menuContext";
 import { formatPhoneForSpeech, sanitizeTextForTTS } from "./normalizer";
+import { detectBroadFamilySlug, isBroadOnlySearchQuery } from "./toolValidator";
 import synonyms from "./synonyms.json";
 import type {
   MascotChatRequest,
@@ -94,6 +95,105 @@ export interface RuleEnforcementResult {
   rulesApplied: string[];
 }
 
+export function isExplicitPriceQuery(transcript: string): boolean {
+  return /(?:kitne\s+ka|kitna\s+hua|price\s+kya|what(?:'s|\s+is)\s+the\s+price|rate\s+batao|cost\b|bill\s+kitna|total\s+kitna|कितने\s+का|कितना\s+हुआ|कीमत|रेट|प्राइस|टोटल\s+कितना)/i.test(
+    transcript
+  );
+}
+
+/**
+ * Returns true ONLY when the customer explicitly asks for prices/bill/breakdown/online-payment
+ * OR when exact readback is mandatory (FINAL_SUMMARY or grouped phone confirmation).
+ */
+export function userAskedForDetails(
+  transcript: string,
+  state?: string,
+  hasGroupedPhoneReadback = false
+): boolean {
+  if (state === "FINAL_SUMMARY" || hasGroupedPhoneReadback) return true;
+  if (isExplicitPriceQuery(transcript)) return true;
+  if (isPaymentQuestion(transcript)) return true;
+  return /(?:kya\s+kya|list\b|breakdown|details?\b|receipt|summary|bill\b|क्या\s+क्या|डिटेल|हिसाब|समरी|बिल\b|कौन\s*कौन\s*से|ऑनलाइन\s*पेमेंट|कार्ड\s*से)/i.test(
+    transcript
+  );
+}
+
+/**
+ * Server-side "Zero Kala Chitta" Anti-Verbosity Guard:
+ * On routine turns (when userAskedForDetails === false and state !== FINAL_SUMMARY),
+ * strips parenthetical price dumps `(₹710)`, `(कुल ₹4648)` and topping-list dumps
+ * `(Paneer, Pineapple, Mushroom के साथ)` and keeps spoken reply crisp (<= 115 chars).
+ */
+export function compressSpokenReply(params: {
+  text: string;
+  transcript: string;
+  state?: string;
+  hasGroupedPhoneReadback?: boolean;
+  maxRoutineChars?: number;
+  maxDetailChars?: number;
+}): { text: string; compressed: boolean } {
+  const {
+    transcript,
+    state,
+    hasGroupedPhoneReadback = false,
+    maxRoutineChars = 115,
+    maxDetailChars = 160,
+  } = params;
+  const original = (params.text ?? "").replace(/\s+/g, " ").trim();
+  if (!original) return { text: "", compressed: false };
+
+  const detailed = userAskedForDetails(transcript, state, hasGroupedPhoneReadback);
+  let out = original;
+
+  if (!detailed) {
+    // Strip parenthetical price/total dumps like "(₹710)", "(कुल 4648 रुपये)", "(99 रुपये)"
+    out = out
+      .replace(/\s*\(\s*(?:नया\s+)?(?:कुल\s+)?(?:₹\s*)?\d+(?:,\d{3})*(?:\.\d{1,2})?(?:\s*रुपये)?(?:\s*से\s*शुरू)?\s*\)/gi, "")
+      .replace(/\s*\(\s*(?:5%\s*GST\s*सहित)\s*\)/gi, "")
+      // Strip verbose topping lists like "(Paneer, Pineapple, Mushroom के साथ)" or "Paneer, Pineapple, Mushroom के साथ"
+      .replace(/\s*\([^)]{10,80}(?:के\s*साथ|add-?ons?|toppings?)\s*\)/gi, "")
+      // Remove redundant trailing "नया कुल ₹123 है।" / "नया कुल 123 रुपये है!"
+      .replace(/\s*[।.!]?\s*नया\s+कुल\s+(?:₹\s*)?\d+(?:,\d{3})*(?:\.\d{1,2})?(?:\s*रुपये)?\s*है[।.!]?/gi, "")
+      // Remove redundant "कुल ₹123।" on routine turns when not asked
+      .replace(/\s*[—,-]?\s*कुल\s+(?:₹\s*)?\d+(?:,\d{3})*(?:\.\d{1,2})?(?:\s*रुपये)?\s*[।.!]?/gi, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/\s+([,।.!?])/g, "$1")
+      .trim();
+
+    // Hard cap routine replies to <= maxRoutineChars (max 2 micro-clauses)
+    const trimmed = enforceShortReply(out, 2, maxRoutineChars);
+    out = trimmed.text;
+  } else {
+    const trimmed = enforceShortReply(out, 2, maxDetailChars);
+    out = trimmed.text;
+  }
+
+  return { text: out, compressed: out !== original };
+}
+
+/**
+ * Strips verbose inline price enumerations (e.g. "Small ₹239, Medium ₹399, Large ₹710"
+ * or "Paneer ₹100, Pineapple ₹100, Mushroom ₹100") whenever the user did NOT ask for prices.
+ */
+export function stripVerboseInlinePrices(
+  text: string,
+  userAskedForPrice: boolean
+): { text: string; stripped: boolean } {
+  if (userAskedForPrice || !text) return { text, stripped: false };
+  // Detect 2+ inline "Label ₹NNN" items listed consecutively
+  const enumRegex =
+    /(?:\s*[—-]\s*|\s*जैसे\s*)?(?:[A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F\s]{0,22}\s*₹\s*\d+(?:\.\d{1,2})?(?:\s*,\s*|\s+या\s+|\s+और\s+)){1,}[A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F\s]{0,22}\s*₹\s*\d+(?:\.\d{1,2})?/g;
+  if (!enumRegex.test(text)) return { text, stripped: false };
+  const cleaned = text
+    .replace(enumRegex, "स्क्रीन पर दिख रहे हैं")
+    .replace(/हमारे\s+पास\s+स्क्रीन\s+पर\s+दिख\s+रहे\s+हैं\s+उपलब्ध\s+हैं/g, "सभी ऑप्शन स्क्रीन पर दिख रहे हैं")
+    .replace(/स्क्रीन\s+पर\s+दिख\s+रहे\s+हैं\s+उपलब्ध\s+हैं/g, "स्क्रीन पर दिख रहे हैं")
+    .replace(/\s{2,}/g, " ")
+    .replace(/स्क्रीन पर दिख रहे हैं\s+स्क्रीन पर दिख रहे हैं/g, "स्क्रीन पर दिख रहे हैं")
+    .trim();
+  return { text: cleaned, stripped: cleaned !== text };
+}
+
 /**
  * Rule 1: Keep spoken replies short & punchy (max 2 sentences, well under 400 chars).
  */
@@ -101,13 +201,14 @@ export function enforceShortReply(text: string, maxSentences = 2, maxChars = 260
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return { text: "", trimmed: false };
 
-  // Protect common abbreviations (incl., e.g., i.e., rs., approx., vs., mr., ms., dr., no.)
-  // and decimal numbers from false sentence splits!
+  // Protect common abbreviations (incl., e.g., i.e., rs., approx., vs., mr., ms., dr., no.),
+  // decimal numbers, AND numbered item prefixes ("1. Classic Burger") from false sentence splits!
   const protectedText = clean
     .replace(/\b(incl|e\.g|i\.e|rs|approx|vs|mr|mrs|ms|dr|no|govt)\./gi, (m) =>
       m.replace(/\./g, "\u0000")
     )
-    .replace(/(\d)\.(\d)/g, "$1\u0000$2");
+    .replace(/(\d)\.(\d)/g, "$1\u0000$2")
+    .replace(/(^|\s)(\d{1,2})\.(?=\s+[A-Za-z\u0900-\u097F])/g, "$1$2\u0000");
 
   const sentences = protectedText
     .split(/(?<=[।!?])\s+|(?<=\.)\s+(?=\S)/)
@@ -146,11 +247,24 @@ export function detectRequestedCategorySlug(
   const lower = transcript.trim().toLowerCase();
   if (!lower) return null;
 
-  // Match against live categories first
-  for (const cat of menuContext.categories) {
+  // Prefer broad family slugs ("pizza", "burger", "momo", "drink", etc.) whenever the user
+  // asks broadly without a sub-category modifier so ALL sections render together on /menu!
+  const broadFamily = detectBroadFamilySlug(transcript);
+  if (broadFamily) {
+    return broadFamily.slug;
+  }
+
+  // Match against live categories longest-name-first so "premium pizza" matches
+  // "Premium Pizzas" instead of short generic "Pizza" ("pizza-cat_pizz")!
+  const sortedCats = [...menuContext.categories].sort(
+    (a, b) => b.name.trim().length - a.name.trim().length
+  );
+  for (const cat of sortedCats) {
     const slug = cat.slug.toLowerCase();
-    const name = cat.name.toLowerCase();
-    if (lower.includes(slug) || lower.includes(name)) {
+    const name = cat.name.toLowerCase().trim();
+    if (!name) continue;
+    const singularName = name.replace(/\bpizzas\b/g, "pizza").replace(/\bburgers\b/g, "burger");
+    if (lower.includes(slug) || lower.includes(name) || (singularName !== name && lower.includes(singularName))) {
       return cat.slug;
     }
   }
@@ -159,6 +273,9 @@ export function detectRequestedCategorySlug(
   for (const [canonical, aliases] of Object.entries(synonyms.categories)) {
     const hit = aliases.some((alias) => lower.includes(alias.toLowerCase()));
     if (!hit) continue;
+
+    const canonicalBroad = detectBroadFamilySlug(canonical);
+    if (canonicalBroad) return canonicalBroad.slug;
 
     const liveMatch = menuContext.categories.find(
       (c) =>
@@ -347,7 +464,24 @@ export function enforceConversationalRules(params: {
     };
   }
 
-  // Rule 2 — Exact Category Filtering
+  // Rule 2 — Broad-Aware Category Filtering (never trap user in a single 5-item sub-category!)
+  toolCalls = toolCalls.map((tc) => {
+    if (tc.name !== "filterMenu") return tc;
+    if (!isBroadOnlySearchQuery(tc.args.searchQuery)) return tc;
+    const broad = detectBroadFamilySlug(request.transcript, tc.args.categorySlug || tc.args.searchQuery);
+    if (!broad) return tc;
+    rulesApplied.push("rule2_expanded_broad_family");
+    return {
+      name: "filterMenu",
+      args: {
+        ...tc.args,
+        categorySlug: broad.slug,
+        categoryName: broad.label,
+        searchQuery: undefined,
+      },
+    };
+  });
+
   const requestedSlug = detectRequestedCategorySlug(request.transcript, menuContext);
   const alreadyActingOnMenuOrItem = toolCalls.some(
     (t) =>
@@ -362,8 +496,15 @@ export function enforceConversationalRules(params: {
     !alreadyActingOnMenuOrItem &&
     CATEGORY_ASK_REGEX.test(request.transcript)
   ) {
+    const broadInfo = detectBroadFamilySlug(request.transcript, requestedSlug);
     toolCalls = [
-      { name: "filterMenu", args: { categorySlug: requestedSlug } },
+      {
+        name: "filterMenu",
+        args: {
+          categorySlug: broadInfo?.slug ?? requestedSlug,
+          ...(broadInfo ? { categoryName: broadInfo.label } : {}),
+        },
+      },
       ...toolCalls,
     ];
     rulesApplied.push("rule2_filter_menu");
@@ -440,18 +581,56 @@ export function enforceConversationalRules(params: {
     }
   }
 
+  // Rule 1b — Screen-aware price stripping (never recite lists of size/addon prices unless asked!)
+  const askedPrice = isExplicitPriceQuery(request.transcript);
+  const priceStripH = stripVerboseInlinePrices(replyHindi, askedPrice);
+  if (priceStripH.stripped) {
+    replyHindi = priceStripH.text;
+    rulesApplied.push("fix1_stripped_verbose_prices");
+  }
+  const priceStripD = stripVerboseInlinePrices(displayText, askedPrice);
+  if (priceStripD.stripped) {
+    displayText = priceStripD.text;
+  }
+
+  // Rule 1c — "Zero Kala Chitta" Anti-Verbosity Compression (routine <= 115 chars, zero unrequested ₹/topping dumps)
+  const hasGroupedPhone =
+    Boolean(infoCall?.args.phone) && infoCall?.args.phone !== request.customerContext.phone;
+  const isFinalSummaryTurn =
+    toolCalls.some((t) => t.name === "showOrderSummary") &&
+    params.response.needsConfirmation;
+  const compHindi = compressSpokenReply({
+    text: replyHindi,
+    transcript: request.transcript,
+    state: isFinalSummaryTurn ? "FINAL_SUMMARY" : undefined,
+    hasGroupedPhoneReadback: hasGroupedPhone,
+  });
+  if (compHindi.compressed) {
+    replyHindi = compHindi.text;
+    rulesApplied.push("zero_kala_chitta_compressed");
+  }
+  const compDisplay = compressSpokenReply({
+    text: displayText,
+    transcript: request.transcript,
+    state: isFinalSummaryTurn ? "FINAL_SUMMARY" : undefined,
+    hasGroupedPhoneReadback: hasGroupedPhone,
+  });
+  if (compDisplay.compressed) {
+    displayText = compDisplay.text;
+  }
+
   // Rule 1 — Short & Punchy (strip standalone greeting prefix on unavailable replies so alternatives aren't chopped!)
   const strippedForBrevity = replyHindi.replace(/^(?:नमस्ते|हेलो|हाय)\s*जी[!.,।]*\s+/i, "");
   const shortSourceHindi =
     strippedForBrevity.length >= 25 && /(उपलब्ध नहीं|नहीं है|not available)/i.test(strippedForBrevity)
       ? strippedForBrevity
       : replyHindi;
-  const shortHindi = enforceShortReply(shortSourceHindi, 2, 260);
+  const shortHindi = enforceShortReply(shortSourceHindi, 2, 160);
   if (shortHindi.trimmed) {
     replyHindi = shortHindi.text;
     rulesApplied.push("rule1_short_reply");
   }
-  const shortDisplay = enforceShortReply(displayText, 2, 280);
+  const shortDisplay = enforceShortReply(displayText, 2, 180);
   if (shortDisplay.trimmed) {
     displayText = shortDisplay.text;
   }

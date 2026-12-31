@@ -16,6 +16,7 @@ let dryRunCounterDate = "";
 let dryRunCounter = 500;
 
 export const MASCOT_OPEN_ITEM_EVENT = "mascot:open-item-options";
+export const MASCOT_CLOSE_ITEM_EVENT = "mascot:close-item-options";
 
 export interface MascotBridgeContext {
   pathname: string;
@@ -302,12 +303,28 @@ export async function executeMascotToolCalls(
     switch (tc.name) {
       case "filterMenu": {
         const params = new URLSearchParams();
-        if (tc.args.categorySlug) params.set("category", tc.args.categorySlug);
-        else if (tc.args.categoryName) params.set("category", tc.args.categoryName);
-        if (tc.args.categorySlug && tc.args.categoryName) {
-          params.set("categoryName", tc.args.categoryName.trim());
+        let slug = tc.args.categorySlug?.trim() || "";
+        let catName = tc.args.categoryName?.trim() || "";
+        const qTrim = tc.args.searchQuery?.trim() || "";
+        // Safety net: collapse generic empty/small "pizzas-*" slugs to broad "pizza"
+        // so ALL pizza sections (Mania, Classic, Pan, Premium, Combos) always render together!
+        if (/^(?:pizza-cat_pizz|pizzas?-[a-z0-9-]+|pizzas?)$/i.test(slug) && (!qTrim || /^pizzas?$/i.test(qTrim))) {
+          slug = "pizza";
+          catName = "All Pizzas";
+        } else if (/^(?:burgers?-cat|burgers?)$/i.test(slug) && (!qTrim || /^burgers?$/i.test(qTrim))) {
+          slug = "burger";
+          catName = "All Burgers";
         }
-        if (tc.args.searchQuery) params.set("q", tc.args.searchQuery);
+        if (slug) params.set("category", slug);
+        else if (catName) params.set("category", catName);
+        if (slug && catName) {
+          params.set("categoryName", catName);
+        }
+        if (qTrim && !/^pizzas?$/i.test(qTrim) && !/^burgers?$/i.test(qTrim)) {
+          params.set("q", qTrim);
+        } else if (qTrim && slug !== "pizza" && slug !== "burger") {
+          params.set("q", qTrim);
+        }
         if (typeof tc.args.isVeg === "boolean") {
           params.set("veg", String(tc.args.isVeg));
         }
@@ -320,6 +337,13 @@ export async function executeMascotToolCalls(
       }
 
       case "openItemOptions": {
+        // FIX 1: Never open legacy centered ItemCustomizationModal while multi-card dock is active!
+        if (mascot.customizationQueue.length > 0) {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
+          }
+          break;
+        }
         if (ctx.pathname === "/menu" && typeof window !== "undefined") {
           window.dispatchEvent(
             new CustomEvent(MASCOT_OPEN_ITEM_EVENT, {
@@ -393,9 +417,99 @@ export async function executeMascotToolCalls(
         break;
       }
 
+      case "modifyCartItemAddOns": {
+        const targetId =
+          tc.args.cartItemId ??
+          (tc.args.menuItemId
+            ? [...cartStore.items].reverse().find((i) => i.menuItemId === tc.args.menuItemId)?.id
+            : undefined);
+        if (targetId) {
+          cartStore.modifyItemAddOns(
+            targetId,
+            tc.args.operations.map((op) => ({
+              action: op.action,
+              addOnId: op.addOnId,
+              ...(op.name ? { name: op.name } : {}),
+              ...(typeof op.price === "number" ? { price: op.price } : {}),
+              quantity: op.quantity,
+            }))
+          );
+          mascot.setDryRunOrderNumber(null);
+          void refreshDeliveryFeeFromLocation();
+        }
+        break;
+      }
+
+      case "replaceCartItem": {
+        const oldLine =
+          (tc.args.oldCartItemId
+            ? cartStore.items.find((i) => i.id === tc.args.oldCartItemId)
+            : undefined) ??
+          (tc.args.oldMenuItemId
+            ? cartStore.items.find((i) => i.menuItemId === tc.args.oldMenuItemId)
+            : undefined);
+        if (oldLine) {
+          const addOns = (tc.args.newAddOns ?? [])
+            .filter((a): a is typeof a & { name: string; price: number } =>
+              Boolean(a.name && typeof a.price === "number")
+            )
+            .map((a) => ({
+              id: a.addOnId ?? a.id ?? "",
+              name: a.name,
+              price: a.price,
+              quantity: Math.max(1, a.quantity || 1),
+            }));
+          const unitPrice = tc.args.newAuthoritativeUnitPrice ?? 0;
+          const addOnSum = addOns.reduce((s, a) => s + a.price * a.quantity, 0);
+          const qty = tc.args.newQuantity ?? oldLine.quantity;
+          // Single atomic Zustand update — never leaves cart half-mutated!
+          cartStore.replaceItem(oldLine.id, {
+            id: `${tc.args.newMenuItemId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            menuItemId: tc.args.newMenuItemId,
+            name: tc.args.newItemName ?? "Item",
+            price: unitPrice,
+            quantity: qty,
+            ...(tc.args.newVariantId
+              ? {
+                  variant: {
+                    id: tc.args.newVariantId,
+                    name: tc.args.newVariantName ?? "",
+                    price: unitPrice,
+                  },
+                }
+              : {}),
+            addOns,
+            totalPrice: (unitPrice + addOnSum) * qty,
+          });
+          mascot.setDryRunOrderNumber(null);
+          mascot.setHasSeenSummary(false);
+          mascot.setNeedsConfirmation(false);
+          mascot.setConfirmationToken(null);
+          void refreshDeliveryFeeFromLocation();
+        }
+        break;
+      }
+
       case "setOrderType": {
         mascot.setOrderType(tc.args.orderType);
+        if (tc.args.paymentMethod) mascot.setPaymentMethod(tc.args.paymentMethod);
         void refreshDeliveryFeeFromLocation(tc.args.orderType);
+        break;
+      }
+
+      case "clearCart": {
+        cartStore.clearCart();
+        mascot.setCustomizationQueue([]);
+        mascot.setWorkingMemory(null);
+        mascot.setCheckoutFlow(null);
+        mascot.setHasSeenSummary(false);
+        mascot.setNeedsConfirmation(false);
+        mascot.setConfirmationToken(null);
+        mascot.setShowSummaryCard(false);
+        mascot.setShowCustomerForm(false);
+        mascot.setDryRunOrderNumber(null);
+        mascot.clearDeliveryInfo();
+        mascot.persistSessionToStorage();
         break;
       }
 

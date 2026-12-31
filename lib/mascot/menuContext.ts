@@ -1,5 +1,6 @@
 import prisma from "@/lib/prisma";
 import { getISTDateTime, isScheduleActive } from "@/lib/utils/timeHelper";
+import { isAdditionalUpsellAddOn } from "./pricing";
 import synonyms from "./synonyms.json";
 
 export const MENU_CONTEXT_TTL_MS = 5 * 60_000;
@@ -628,7 +629,10 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       ? defaultVariant.price
       : applyDiscount(basePriceNum, discountRule);
 
-    const requiresCustomization = variants.length > 1 || addOns.length > 0;
+    // Cross-sell / additional items (Ice Cream, Oreo, Kit Kat, Brownie, Add Small Fries + Masala Coke)
+    // remain orderable in `addOns`, but do NOT force a fake customization card!
+    const hasRealCustomizationAddOns = addOns.some((a) => !isAdditionalUpsellAddOn(a));
+    const requiresCustomization = variants.length > 1 || hasRealCustomizationAddOns;
 
     transformedItems.push({
       id: item.id,
@@ -642,7 +646,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
       originalDisplayPrice,
       hasVariants: variants.length > 0,
       hasAddOns: addOns.length > 0,
-      hasCustomization: variants.length > 0 || addOns.length > 0,
+      hasCustomization: requiresCustomization,
       requiresCustomization,
       optionsSource,
       ...(discountInfo ? { discount: discountInfo } : {}),
