@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit, getClientIp, resolveRouteRateLimit } from "@/lib/mascot/guards";
 import {
-  buildCafeSttKeyterms,
   buildOfflineFallbackPayload,
+  detectSttHallucination,
   MAX_AUDIO_BYTES,
   MAX_AUDIO_DURATION_MS,
   MIN_AUDIO_DURATION_MS,
@@ -142,17 +142,21 @@ export async function POST(request: NextRequest) {
   try {
     const arrayBuffer = await audioEntry.arrayBuffer();
     const audioBuffer = Buffer.from(arrayBuffer);
-    const keyterms = await buildCafeSttKeyterms();
 
+    // FIX 1: Never pass menu list prompt/keyterms to Sarvam saaras:v4 (prevents decoder loop regurgitation).
     const result = await transcribeAudio({
       audioBuffer,
       format,
       languageCode: "hi-IN",
-      keyterms,
       ...(durationMs !== null ? { durationMs } : {}),
     });
 
-    if (result.empty) {
+    // FIX 2: Deterministic STT Hallucination & Loop Guard before returning anything to client/Gemini.
+    const hallucination = result.empty
+      ? { isHallucination: false }
+      : detectSttHallucination(result.transcript, durationMs ?? undefined);
+
+    if (result.empty || hallucination.isHallucination) {
       logMascotEvent({
         eventType: "stt",
         emptyTranscript: true,
@@ -163,6 +167,9 @@ export async function POST(request: NextRequest) {
           transcript: "",
           empty: true,
           ...(result.lowConfidence ? { lowConfidence: true } : {}),
+          ...(hallucination.isHallucination && hallucination.reason
+            ? { filteredReason: hallucination.reason }
+            : {}),
           languageCode: result.languageCode || "hi-IN",
           latencyMs: result.latencyMs,
         },
@@ -170,7 +177,9 @@ export async function POST(request: NextRequest) {
           status: 200,
           headers: result.lowConfidence
             ? { "X-Mascot-Low-Confidence": "true" }
-            : undefined,
+            : hallucination.isHallucination && hallucination.reason
+              ? { "X-Mascot-Stt-Filtered": hallucination.reason }
+              : undefined,
         }
       );
     }

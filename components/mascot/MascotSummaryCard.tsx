@@ -1,12 +1,17 @@
 "use client";
 
-import { cartBill } from "@/lib/cartBill";
 import { CheckCircle2, ShoppingBag, Trash2 } from "lucide-react";
-import type { MascotCartItemSnapshot, MascotOrderType } from "@/types/mascot";
+import type {
+  MascotCartItemSnapshot,
+  MascotOrderType,
+  MascotPaymentMethod,
+} from "@/types/mascot";
+import { PAYMENT_BADGE_LABELS } from "@/lib/mascot/checkoutFlow";
 
 interface MascotSummaryCardProps {
   items: MascotCartItemSnapshot[];
   orderType?: MascotOrderType;
+  paymentMethod?: MascotPaymentMethod | string | null;
   deliveryFee?: number;
   isDryRun?: boolean;
   isSubmitting?: boolean;
@@ -18,6 +23,7 @@ interface MascotSummaryCardProps {
 export default function MascotSummaryCard({
   items,
   orderType = "DINE_IN",
+  paymentMethod = null,
   deliveryFee = 0,
   isDryRun = true,
   isSubmitting = false,
@@ -26,8 +32,9 @@ export default function MascotSummaryCard({
   confirmDisabled = false,
 }: MascotSummaryCardProps) {
   const subtotal = items.reduce((sum, i) => sum + i.totalPrice, 0);
+  const tax = Math.round(subtotal * 0.05);
   const effectiveDelivery = orderType === "DELIVERY" ? deliveryFee : 0;
-  const { tax, grandTotal } = cartBill(subtotal, effectiveDelivery);
+  const grandTotal = subtotal + tax + effectiveDelivery;
 
   if (items.length === 0) {
     return (
@@ -48,7 +55,13 @@ export default function MascotSummaryCard({
           <h4 className="text-xs font-extrabold uppercase tracking-wider">Order Summary</h4>
         </div>
         <span className="px-2 py-0.5 rounded-full bg-white/10 text-[10px] font-bold">
-          Pay at Counter / COD
+          {paymentMethod && paymentMethod in PAYMENT_BADGE_LABELS
+            ? PAYMENT_BADGE_LABELS[paymentMethod as MascotPaymentMethod]
+            : orderType === "DELIVERY"
+              ? "Cash / UPI on Delivery"
+              : orderType === "PICKUP"
+                ? "Pickup Payment"
+                : "Pay at Counter (Dine-In)"}
         </span>
       </div>
 
@@ -73,7 +86,15 @@ export default function MascotSummaryCard({
               )}
               {item.addOns.length > 0 && (
                 <p className="text-[10px] text-warm-300">
-                  + {item.addOns.map((a) => `${a.quantity > 1 ? `${a.quantity}x ` : ""}${a.name}`).join(", ")}
+                  + {item.addOns
+                    .map((a) => {
+                      const q = Math.max(1, a.quantity || 1);
+                      const line = Math.round(a.price * q * 100) / 100;
+                      if (q === 2) return `Double ${a.name} ×2 (₹${line})`;
+                      if (q > 2) return `${a.name} ×${q} (₹${line})`;
+                      return `${a.name} (₹${line})`;
+                    })
+                    .join(", ")}
                 </p>
               )}
             </div>
@@ -83,7 +104,6 @@ export default function MascotSummaryCard({
                 <button
                   type="button"
                   aria-label={`Remove ${item.name}`}
-                  disabled={confirmDisabled || isSubmitting}
                   onClick={() => onRemoveItem(item.cartItemId)}
                   className="p-1 rounded-lg hover:bg-white/10 text-warm-400 hover:text-white cursor-pointer"
                 >

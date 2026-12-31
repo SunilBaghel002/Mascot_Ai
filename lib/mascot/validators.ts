@@ -49,6 +49,12 @@ import type {
   MascotToolCall,
 } from "@/types/mascot";
 
+export { resolveReferenceFromMemory } from "./workingMemory";
+export {
+  computeReconciledCartSummary,
+  hasExplicitCheckoutIntent,
+} from "./part2Processor";
+
 export interface Layer4SessionState {
   sessionId: string;
   hasSeenSummary: boolean;

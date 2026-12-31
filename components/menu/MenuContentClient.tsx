@@ -8,7 +8,10 @@ import MenuItemCard, { type MenuItemData } from "@/components/menu/MenuItemCard"
 import ItemCustomizationModal from "@/components/menu/ItemCustomizationModal";
 import { useSearchParams, useRouter } from "next/navigation";
 import { isScheduleActive } from "@/lib/utils/timeHelper";
-import { MASCOT_OPEN_ITEM_EVENT } from "@/lib/mascot-bridge/MascotActionBridge";
+import {
+  MASCOT_CLOSE_ITEM_EVENT,
+  MASCOT_OPEN_ITEM_EVENT,
+} from "@/lib/mascot-bridge/MascotActionBridge";
 
 interface MenuContentClientProps {
   initialCategories: any[];
@@ -20,6 +23,18 @@ function normalizeFilterToken(value: string): string {
   return value.toLowerCase().trim().replace(/[\s_]+/g, "-");
 }
 
+const BROAD_MENU_FAMILY_KEYWORDS: Record<string, string[]> = {
+  pizza: ["pizza", "piza"],
+  burger: ["burger"],
+  momo: ["momo"],
+  drink: ["drink", "beverage", "mocktail", "cooler", "shake", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  beverage: ["drink", "beverage", "mocktail", "cooler", "shake", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  pasta: ["pasta"],
+  sandwich: ["sandwich"],
+  side: ["side", "fries", "garlic-bread", "garlic bread", "dip", "nugget", "wrap"],
+  dessert: ["dessert", "brownie", "sundae", "cake", "lava", "choco"],
+};
+
 function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   if (!categoryParam) return true;
   const target = normalizeFilterToken(categoryParam);
@@ -27,8 +42,13 @@ function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   const id = normalizeFilterToken(String(cat?.id || ""));
   const name = normalizeFilterToken(String(cat?.name || ""));
   if (slug === target || id === target || name === target) return true;
-  // Support broad category aliases like "pizza" -> "veg-pizza", "non-veg-pizza"
   const singular = target.replace(/s$/, "");
+  const familyTokens = BROAD_MENU_FAMILY_KEYWORDS[singular] ?? BROAD_MENU_FAMILY_KEYWORDS[target];
+  if (familyTokens) {
+    return familyTokens.some(
+      (tok) => slug.includes(tok) || name.includes(tok)
+    );
+  }
   return (
     slug.includes(target) ||
     name.includes(target) ||
@@ -232,8 +252,13 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
         focusAndHighlightItem(target, true);
       }
     };
+    const onMascotCloseItem = () => setItemToCustomize(null);
     window.addEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
-    return () => window.removeEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+    window.addEventListener(MASCOT_CLOSE_ITEM_EVENT, onMascotCloseItem);
+    return () => {
+      window.removeEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+      window.removeEventListener(MASCOT_CLOSE_ITEM_EVENT, onMascotCloseItem);
+    };
   }, [initialMenuItems, focusAndHighlightItem]);
 
   // Handle automatic focus from header search trigger

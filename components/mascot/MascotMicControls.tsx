@@ -30,7 +30,7 @@ export default function MascotMicControls({
 
   const handleSend = () => {
     const trimmed = draft.trim();
-    if (isBusy || !trimmed || !onSubmitText) return;
+    if (!trimmed || !onSubmitText) return;
     onSubmitText(trimmed);
     setDraft("");
   };

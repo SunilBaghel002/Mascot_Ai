@@ -1,115 +1,20 @@
 "use client";
 
 import { create } from "zustand";
-import type { MascotErrorCode, MascotMood, MascotOrderType, MascotQuickChip } from "@/types/mascot";
+import type {
+  CheckoutFlowState,
+  MascotCustomizationQueueItem,
+  MascotErrorCode,
+  MascotHistoryTurn,
+  MascotMood,
+  MascotOrderType,
+  MascotQuickChip,
+  SessionWorkingMemory,
+} from "@/types/mascot";
+import type { MascotChatMessageItem } from "@/components/mascot/MascotChatHistory";
 
-import { z } from "zod";
-import { cartPlanSchema, focusSchema, lastDeletedSchema } from "@/lib/mascot/cartPlanSchema";
-import {
-  MascotCartItemSnapshotSchema,
-  MascotOrderTypeSchema,
-  MascotQuickChipSchema,
-} from "@/lib/mascot/schemas";
-import { useCartStore } from "@/store/cart";
-import { useLocationStore } from "@/store/location";
-
-const STORAGE = "hello-pizza-conversation-v1";
-export const RETENTION = 60 * 60_000;
-
-const messageSchema = z.object({
-  id: z.uuid(),
-  role: z.enum(["assistant", "user"]),
-  text: z.string(),
-  time: z.number(),
-  error: z.boolean().optional(),
-  summary: z.array(MascotCartItemSnapshotSchema).optional(),
-  recommendations: z.array(z.string()).optional(),
-  orderNumber: z.string().optional(),
-});
-export type Message = z.infer<typeof messageSchema>;
-const sessionSchema = z.object({
-  sessionId: z
-    .string()
-    .regex(/^mascot-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/),
-  updatedAt: z.number(),
-  history: z.array(messageSchema),
-  hasGreeted: z.boolean(),
-  orderType: MascotOrderTypeSchema,
-  customerName: z.string(),
-  customerPhone: z.string(),
-  deliveryAddress: z.string(),
-  hasSeenSummary: z.boolean(),
-  confirmationToken: z.string().nullable(),
-  needsConfirmation: z.boolean(),
-  showSummaryCard: z.boolean(),
-  showCustomerForm: z.boolean(),
-  deliveryFee: z.number(),
-  paymentMethod: z.string().nullable(),
-  quickChips: z.array(MascotQuickChipSchema),
-  machineState: z.string(),
-  isDryRun: z.boolean(),
-  pending: z.enum(["checkout", "confirm", "details", "other"]),
-  version: z.string(),
-  references: z.array(z.string()),
-  preferences: z.array(z.string()),
-  activeItemId: z.string().optional(),
-  plan: cartPlanSchema.optional(),
-  focus: focusSchema.optional(),
-  lastDeleted: lastDeletedSchema.optional(),
-  lastCartId: z.uuid().optional(),
-  lastUserTranscript: z.string(),
-  retryId: z.uuid().optional(),
-});
-type SavedSession = z.infer<typeof sessionSchema>;
-
-export function cartVersion() {
-  const { items, cartId } = useCartStore.getState();
-  const { customerName, customerPhone, orderType, deliveryAddress } = useMascotStore.getState();
-  return JSON.stringify([
-    cartId,
-    items,
-    customerName,
-    customerPhone,
-    orderType,
-    orderType === "DELIVERY" && [deliveryAddress, useLocationStore.getState().coordinates],
-  ]);
-}
-
-export function saveSession() {
-  const state = useMascotStore.getState();
-  try {
-    sessionStorage.setItem(STORAGE, JSON.stringify(sessionSchema.parse(state)));
-  } catch {
-    state.setError("NETWORK_ERROR", "Conversation storage unavailable. Keep this tab open.");
-  }
-}
-
-function restoreSession(): SavedSession | null {
-  try {
-    const raw = sessionStorage.getItem(STORAGE);
-    if (!raw) return null;
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(raw);
-    } catch {
-      decoded = null;
-    }
-    const parsed = sessionSchema.safeParse(decoded);
-    if (
-      parsed.success &&
-      parsed.data.updatedAt <= Date.now() &&
-      Date.now() - parsed.data.updatedAt < RETENTION
-    ) {
-      return parsed.data;
-    }
-    sessionStorage.removeItem(STORAGE);
-    useCartStore.getState().clearCart();
-    useLocationStore.setState({ coordinates: null, address: null });
-  } catch {
-    // Private browsing can disable storage. The store remains usable in memory.
-  }
-  return null;
-}
+const CUSTOMER_STORAGE_KEY = "hello-pizza-customer";
+const SESSION_CHAT_STORAGE_KEY = "hello-pizza-mascot-session-v1";
 
 export type CustomerFormField = "name" | "phone" | "address" | "gps";
 
@@ -120,8 +25,38 @@ export const DEFAULT_QUICK_CHIPS: MascotQuickChip[] = [
   { id: "init-sides", label: "🍟 Sides", value: "Sides dikhao" },
 ];
 
-export interface MascotStoreState extends SavedSession {
+function createSessionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `mascot-${crypto.randomUUID()}`;
+  }
+  return `mascot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function readSavedCustomerName(): string {
+  // Fresh testing mode: never restore saved customer name from localStorage
+  if (typeof window === "undefined") return "";
+  try {
+    window.localStorage.removeItem(CUSTOMER_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
+export function saveCustomerName(_name: string): void {
+  // Fresh testing mode: do not persist customer name in browser storage
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(CUSTOMER_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export interface MascotStoreState {
+  sessionId: string;
   isOpen: boolean;
+  hasGreeted: boolean;
   mood: MascotMood;
   isRecording: boolean;
   isUserSpeaking: boolean;
@@ -131,14 +66,35 @@ export interface MascotStoreState extends SavedSession {
   inactivityPaused: boolean;
 
   userTranscript: string;
+  lastUserTranscript: string;
   mascotReply: string;
+  history: MascotHistoryTurn[];
+  messages: MascotChatMessageItem[];
+  workingMemory: SessionWorkingMemory | null;
+  checkoutFlow: CheckoutFlowState | null;
+  quickChips: MascotQuickChip[];
 
+  machineState: string;
+  paymentMethod: string | null;
+  orderType: MascotOrderType;
   savedName: string;
+  customerName: string;
+  customerPhone: string;
+  deliveryAddress: string;
+  hasSeenSummary: boolean;
+  needsConfirmation: boolean;
+  confirmationToken: string | null;
+  customizationQueue: MascotCustomizationQueueItem[];
 
+  showCustomerForm: boolean;
+  showSummaryCard: boolean;
   requestedFields: CustomerFormField[];
 
+  isDryRun: boolean;
+  dryRunOrderNumber: string | null;
   isSubmittingOrder: boolean;
 
+  deliveryFee: number;
   deliveryDistanceKm: number | null;
   deliveryMinOrder: number;
   deliveryFeeMessage: string | null;
@@ -157,17 +113,32 @@ export interface MascotStoreState extends SavedSession {
   setBusy: (busy: boolean) => void;
   setMuted: (muted: boolean) => void;
   setInactivityPaused: (paused: boolean) => void;
+  setUserTranscript: (text: string) => void;
+  setLastUserTranscript: (text: string) => void;
   setMascotReply: (text: string) => void;
+  appendHistory: (userText: string, assistantText: string) => void;
+  appendMessage: (msg: MascotChatMessageItem) => void;
+  setWorkingMemory: (mem: SessionWorkingMemory | null) => void;
+  setCheckoutFlow: (flow: CheckoutFlowState | null) => void;
+  hydrateSessionFromStorage: () => void;
+  persistSessionToStorage: () => void;
   setQuickChips: (chips: MascotQuickChip[]) => void;
+  setMachineState: (state: string) => void;
+  setPaymentMethod: (method: string | null) => void;
   setOrderType: (orderType: MascotOrderType) => void;
-  hydrateSession: () => void;
+  hydrateSavedName: () => void;
   setCustomerName: (name: string, persist?: boolean) => void;
   setCustomerPhone: (phone: string) => void;
   setDeliveryAddress: (address: string) => void;
   setHasSeenSummary: (seen: boolean) => void;
   setNeedsConfirmation: (needs: boolean) => void;
+  setConfirmationToken: (token: string | null) => void;
+  setCustomizationQueue: (queue: MascotCustomizationQueueItem[]) => void;
   setShowCustomerForm: (show: boolean, fields?: CustomerFormField[]) => void;
   setShowSummaryCard: (show: boolean) => void;
+  setIsDryRun: (dryRun: boolean) => void;
+  setDryRunOrderNumber: (orderNumber: string | null) => void;
+  setSubmittingOrder: (submitting: boolean) => void;
   setDeliveryInfo: (info: {
     deliveryFee: number;
     distanceKm?: number | null;
@@ -182,11 +153,6 @@ export interface MascotStoreState extends SavedSession {
 
 export const useMascotStore = create<MascotStoreState>((set) => ({
   sessionId: "mascot-ssr",
-  pending: "other",
-  updatedAt: 0,
-  version: "",
-  references: [],
-  preferences: [],
   isOpen: false,
   hasGreeted: false,
   mood: "idle",
@@ -201,6 +167,9 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
   lastUserTranscript: "",
   mascotReply: "नमस्ते! आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?",
   history: [],
+  messages: [],
+  workingMemory: null,
+  checkoutFlow: null,
   quickChips: DEFAULT_QUICK_CHIPS,
 
   machineState: "GREETING",
@@ -213,12 +182,14 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
   hasSeenSummary: false,
   needsConfirmation: false,
   confirmationToken: null,
+  customizationQueue: [],
 
   showCustomerForm: false,
   showSummaryCard: false,
   requestedFields: ["name", "phone"],
 
   isDryRun: true, // Default-safe until server header confirms X-Mascot-Dry-Run: false
+  dryRunOrderNumber: null,
   isSubmittingOrder: false,
 
   deliveryFee: 0,
@@ -239,45 +210,95 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
   setBusy: (isBusy) => set({ isBusy }),
   setMuted: (isMuted) => set({ isMuted }),
   setInactivityPaused: (inactivityPaused) => set({ inactivityPaused }),
+  setUserTranscript: (userTranscript) => set({ userTranscript }),
+  setLastUserTranscript: (lastUserTranscript) => set({ lastUserTranscript }),
   setMascotReply: (mascotReply) => set({ mascotReply }),
-  setQuickChips: (quickChips) => set({ quickChips }),
-  setOrderType: (orderType) => set({ orderType }),
-  hydrateSession: () => {
-    const state = useMascotStore.getState();
-    if (state.sessionId !== "mascot-ssr") {
-      if (Date.now() - state.updatedAt >= RETENTION && !state.isBusy) {
-        if (state.hasGreeted) state.resetSession();
-        else set({ updatedAt: Date.now() });
-      }
-      return;
+  appendHistory: (userText, assistantText) =>
+    set((state) => ({
+      history: [
+        ...state.history,
+        { role: "user" as const, text: userText },
+        { role: "assistant" as const, text: assistantText },
+      ].slice(-12),
+    })),
+  appendMessage: (msg) =>
+    set((state) => ({
+      messages: [...state.messages, msg].slice(-80),
+    })),
+  setWorkingMemory: (workingMemory) => set({ workingMemory }),
+  setCheckoutFlow: (checkoutFlow) => set({ checkoutFlow }),
+  hydrateSessionFromStorage: () => {
+    // Fresh testing mode: clear any legacy chat/name storage and always start clean on refresh
+    if (typeof window === "undefined") return;
+    try {
+      window.sessionStorage.removeItem(SESSION_CHAT_STORAGE_KEY);
+      window.localStorage.removeItem(CUSTOMER_STORAGE_KEY);
+    } catch {
+      // ignore
     }
-    const saved = restoreSession();
-    if (saved) {
-      set({
-        ...saved,
-        savedName: saved.customerName,
-        mascotReply: saved.history.at(-1)?.text ?? state.mascotReply,
-        ...(saved.retryId && {
-          errorCode: "NETWORK_ERROR",
-          errorMessage: "Response interrupted. Retry to check the result.",
-        }),
-      });
-    } else {
-      set({ sessionId: "mascot-" + crypto.randomUUID(), updatedAt: Date.now() });
+    set({
+      sessionId: createSessionId(),
+      messages: [],
+      history: [],
+      workingMemory: null,
+      checkoutFlow: null,
+      customizationQueue: [],
+      savedName: "",
+      customerName: "",
+      customerPhone: "",
+      deliveryAddress: "",
+      hasGreeted: false,
+      hasSeenSummary: false,
+      needsConfirmation: false,
+      confirmationToken: null,
+      showCustomerForm: false,
+      showSummaryCard: false,
+      dryRunOrderNumber: null,
+      machineState: "GREETING",
+      paymentMethod: null,
+    });
+  },
+  persistSessionToStorage: () => {
+    // Fresh testing mode: never persist chat history or session data in sessionStorage
+    if (typeof window === "undefined") return;
+    try {
+      window.sessionStorage.removeItem(SESSION_CHAT_STORAGE_KEY);
+    } catch {
+      // ignore
     }
   },
-  setCustomerName: (customerName, persist = false) =>
-    set((state) => ({ customerName, savedName: persist ? customerName.trim() : state.savedName })),
+  setQuickChips: (quickChips) => set({ quickChips }),
+  setMachineState: (machineState) => set({ machineState }),
+  setPaymentMethod: (paymentMethod) => set({ paymentMethod }),
+  setOrderType: (orderType) => set({ orderType }),
+  hydrateSavedName: () => {
+    readSavedCustomerName();
+    set((state) => ({
+      sessionId: state.sessionId === "mascot-ssr" ? createSessionId() : state.sessionId,
+      savedName: "",
+    }));
+  },
+  setCustomerName: (customerName) => {
+    set({
+      customerName,
+      savedName: "",
+    });
+  },
   setCustomerPhone: (customerPhone) => set({ customerPhone }),
   setDeliveryAddress: (deliveryAddress) => set({ deliveryAddress }),
   setHasSeenSummary: (hasSeenSummary) => set({ hasSeenSummary }),
   setNeedsConfirmation: (needsConfirmation) => set({ needsConfirmation }),
+  setConfirmationToken: (confirmationToken) => set({ confirmationToken }),
+  setCustomizationQueue: (customizationQueue) => set({ customizationQueue }),
   setShowCustomerForm: (showCustomerForm, fields) =>
     set((state) => ({
       showCustomerForm,
       requestedFields: fields ?? state.requestedFields,
     })),
   setShowSummaryCard: (showSummaryCard) => set({ showSummaryCard }),
+  setIsDryRun: (isDryRun) => set({ isDryRun }),
+  setDryRunOrderNumber: (dryRunOrderNumber) => set({ dryRunOrderNumber }),
+  setSubmittingOrder: (isSubmittingOrder) => set({ isSubmittingOrder }),
   setDeliveryInfo: ({
     deliveryFee,
     distanceKm = null,
@@ -302,20 +323,47 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
     }),
   setError: (errorCode, errorMessage) => set({ errorCode, errorMessage }),
   resetSession: () => {
-    if (useMascotStore.getState().isBusy) return;
-    useCartStore.getState().clearCart();
-    useLocationStore.setState({ coordinates: null, address: null });
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem(SESSION_CHAT_STORAGE_KEY);
+        window.localStorage.removeItem(CUSTOMER_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
     set({
-      ...useMascotStore.getInitialState(),
-      sessionId: "mascot-" + crypto.randomUUID(),
-      updatedAt: Date.now(),
-      lastCartId: undefined,
-      retryId: undefined,
-      activeItemId: undefined,
-      plan: undefined,
-      focus: undefined,
-      lastDeleted: undefined,
+      sessionId: createSessionId(),
+      hasGreeted: false,
+      mood: "idle",
+      isRecording: false,
+      isUserSpeaking: false,
+      isSpeaking: false,
+      isBusy: false,
+      inactivityPaused: false,
+      userTranscript: "",
+      lastUserTranscript: "",
+      mascotReply: "नमस्ते! आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?",
+      history: [],
+      messages: [],
+      workingMemory: null,
+      checkoutFlow: null,
+      quickChips: DEFAULT_QUICK_CHIPS,
+      machineState: "GREETING",
+      paymentMethod: null,
+      hasSeenSummary: false,
+      needsConfirmation: false,
+      confirmationToken: null,
+      customizationQueue: [],
+      showCustomerForm: false,
+      showSummaryCard: false,
+      dryRunOrderNumber: null,
+      isSubmittingOrder: false,
+      errorCode: null,
+      errorMessage: null,
+      savedName: "",
+      customerName: "",
+      customerPhone: "",
+      deliveryAddress: "",
     });
-    saveSession();
   },
 }));
