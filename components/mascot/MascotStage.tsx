@@ -3,30 +3,32 @@
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import type { MascotStageProps } from "@/types/mascot";
+import type { MascotViseme } from "@/lib/mascot-ui/textVisemeSync";
+import BunnyMascotCanvas, { type BunnyFacing } from "./BunnyMascotCanvas";
 import PizzoBotSvg from "./PizzoBotSvg";
 
-const RIVE_ASSET_URL = "/mascot/hello-pizza-mascot.riv";
+const DEFAULT_BUNNY_ASSET_KEY = "/mascot/hello-pizza-bunny.riv";
 
 const RiveMascotCanvas = dynamic(() => import("./RiveMascotCanvas"), {
   ssr: false,
 });
-
-// Cache HEAD check once per page load to avoid duplicate probes across overlays / StrictMode.
-let riveAssetProbe: Promise<boolean> | null = null;
-function checkRiveAssetAvailable(): Promise<boolean> {
-  if (!riveAssetProbe) {
-    riveAssetProbe = fetch(RIVE_ASSET_URL, { method: "HEAD" })
-      .then((res) => res.ok)
-      .catch(() => false);
-  }
-  return riveAssetProbe;
-}
 
 const SIZE_CLASSES: Record<NonNullable<MascotStageProps["size"]>, string> = {
   sm: "w-28 h-28",
   md: "w-40 h-40",
   lg: "w-56 h-56",
 };
+
+interface MascotStageLocalProps extends MascotStageProps {
+  /** Optional override for testing alternate Rive assets (e.g. /mascot/hello-pizza-mascot.riv). */
+  riveSrc?: string;
+  /** Optional text-synchronized viseme shape for Bunny lip-sync. */
+  viseme?: MascotViseme;
+  jawScale?: number;
+  /** Optional 3-zone facing override (used in /mascot-preview QA). */
+  facing?: BunnyFacing;
+  enableTurnaround?: boolean;
+}
 
 export default function MascotStage({
   mood,
@@ -35,36 +37,48 @@ export default function MascotStage({
   useFallbackSvg = false,
   size = "md",
   className = "",
-}: MascotStageProps) {
-  const [riveAvailable, setRiveAvailable] = useState(false);
+  riveSrc = DEFAULT_BUNNY_ASSET_KEY,
+  viseme,
+  jawScale,
+  facing = "right",
+  enableTurnaround = false,
+}: MascotStageLocalProps) {
   const [riveReady, setRiveReady] = useState(false);
   const [riveFailed, setRiveFailed] = useState(false);
 
-  useEffect(() => {
-    if (useFallbackSvg) {
-      setRiveAvailable(false);
-      setRiveReady(false);
-      return;
-    }
-    let active = true;
-    checkRiveAssetAvailable().then((ok) => {
-      if (active) {
-        setRiveAvailable(ok);
-        if (!ok) setRiveReady(false);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [useFallbackSvg]);
+  const isBunny = riveSrc.includes("bunny");
 
-  const mountRive = !useFallbackSvg && riveAvailable && !riveFailed;
+  useEffect(() => {
+    setRiveFailed(false);
+    setRiveReady(false);
+  }, [useFallbackSvg, riveSrc]);
+
+  // Option 1 (default for Bunny): instant zero-splash GPU-composited WebP rig (197 KB first load, 0 WASM!)
+  if (isBunny && !useFallbackSvg) {
+    return (
+      <div
+        className={`relative flex items-center justify-center mx-auto ${SIZE_CLASSES[size]} ${className}`}
+      >
+        <BunnyMascotCanvas
+          mood={mood}
+          mouthOpen={mouthOpen}
+          isMicActive={isMicActive}
+          viseme={viseme}
+          jawScale={jawScale}
+          facing={facing}
+          enableTurnaround={enableTurnaround}
+        />
+      </div>
+    );
+  }
+
+  // Fallback SVG or legacy Pizzo Bot (.riv) comparison mode
+  const mountRive = !useFallbackSvg && !riveFailed;
 
   return (
     <div
       className={`relative flex items-center justify-center mx-auto ${SIZE_CLASSES[size]} ${className}`}
     >
-      {/* Keep crisp SVG visible while Rive WASM initializes so there is zero black-square flash */}
       {(!mountRive || !riveReady) && (
         <PizzoBotSvg
           mood={mood}
@@ -76,12 +90,12 @@ export default function MascotStage({
 
       {mountRive && (
         <RiveMascotCanvas
-          src={RIVE_ASSET_URL}
+          key={riveSrc}
+          src={riveSrc}
           mood={mood}
           mouthOpen={mouthOpen}
           isMicActive={isMicActive}
           onLoad={() => {
-            // Wait two animation frames so Rive paints its first real frame before revealing canvas
             requestAnimationFrame(() => {
               requestAnimationFrame(() => setRiveReady(true));
             });

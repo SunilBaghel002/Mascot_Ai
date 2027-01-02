@@ -18,6 +18,14 @@ export const MASCOT_OPEN_ITEM_EVENT = "mascot:open-item-options";
 export interface MascotBridgeContext {
   pathname: string;
   navigate: (url: string) => void;
+  onFilterMenuInline?: (args: {
+    categorySlug?: string;
+    categoryName?: string;
+    searchQuery?: string;
+    isVeg?: boolean;
+    maxPrice?: number;
+  }) => boolean;
+  onOpenItemInline?: (args: { menuItemId: string; itemName: string }) => boolean;
 }
 
 export function cartItemsToMascotSnapshot(items: CartItem[]): MascotCartItemSnapshot[] {
@@ -170,6 +178,9 @@ export async function executeMascotToolCalls(
   for (const tc of toolCalls) {
     switch (tc.name) {
       case "filterMenu": {
+        if (ctx.onFilterMenuInline?.(tc.args)) {
+          break;
+        }
         const params = new URLSearchParams();
         if (tc.args.categorySlug) params.set("category", tc.args.categorySlug);
         else if (tc.args.categoryName) params.set("category", tc.args.categoryName);
@@ -189,6 +200,9 @@ export async function executeMascotToolCalls(
       }
 
       case "openItemOptions": {
+        if (ctx.onOpenItemInline?.(tc.args)) {
+          break;
+        }
         if (ctx.pathname === "/menu" && typeof window !== "undefined") {
           window.dispatchEvent(
             new CustomEvent(MASCOT_OPEN_ITEM_EVENT, {

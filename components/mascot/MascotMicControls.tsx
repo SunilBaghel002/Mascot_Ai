@@ -10,6 +10,9 @@ interface MascotMicControlsProps {
   isSpeaking?: boolean;
   isBusy?: boolean;
   isMuted?: boolean;
+  defaultShowTextInput?: boolean;
+  placeholder?: string;
+  idleButtonLabel?: string;
   onToggleRecord: () => void;
   onToggleMute?: () => void;
   onSubmitText?: (text: string) => void;
@@ -21,11 +24,14 @@ export default function MascotMicControls({
   isSpeaking = false,
   isBusy = false,
   isMuted = false,
+  defaultShowTextInput = false,
+  placeholder = "टाइप करें — जैसे: Pizza dikhao...",
+  idleButtonLabel = "Start Live Voice • बोलिए",
   onToggleRecord,
   onToggleMute,
   onSubmitText,
 }: MascotMicControlsProps) {
-  const [showTextInput, setShowTextInput] = useState(false);
+  const [showTextInput, setShowTextInput] = useState(defaultShowTextInput);
   const [draft, setDraft] = useState("");
 
   const handleSend = () => {
@@ -49,7 +55,7 @@ export default function MascotMicControls({
             type="text"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="टाइप करें — जैसे: Pizza dikhao..."
+            placeholder={placeholder}
             className="flex-1 px-3.5 py-2.5 rounded-xl bg-warm-100 border border-warm-200 text-sm font-medium text-warm-900 placeholder:text-warm-400 focus:outline-none focus:ring-2 focus:ring-primary/25 focus:bg-white"
           />
           <button
@@ -116,7 +122,7 @@ export default function MascotMicControls({
           ) : (
             <>
               <Mic className="w-4 h-4" />
-              <span>{isBusy ? "सुन / सोच रहा हूँ..." : "Start Live Voice • बोलिए"}</span>
+              <span>{isBusy ? "सुन / सोच रहा हूँ..." : idleButtonLabel}</span>
             </>
           )}
         </motion.button>

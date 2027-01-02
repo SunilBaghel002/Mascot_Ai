@@ -27,6 +27,7 @@ import {
 import MenuItemCard, { type MenuItemData } from "@/components/menu/MenuItemCard";
 import { getFallbackImage, isValidImageUrl } from "@/lib/utils/menuHelper";
 import { isScheduleActive } from "@/lib/utils/timeHelper";
+import { useEntryStore } from "@/store/entry";
 
 // ─── Mock Data ────────────────────────────────────────────────
 const HERO_ITEM = {
@@ -171,10 +172,12 @@ interface HomeClientProps {
   initialAds: any[];
   initialBestSellers: any[];
   initialDiscounts?: any[];
+  /** When true, hides the classic gallery hero so MascotLandingStage serves as the hero above the exact same storefront sections. */
+  hideHero?: boolean;
 }
 
 // ─── Main Page ────────────────────────────────────────────────
-export default function HomeClient({ initialCategories, initialAds, initialBestSellers, initialDiscounts = [] }: HomeClientProps) {
+export default function HomeClient({ initialCategories, initialAds, initialBestSellers, initialDiscounts = [], hideHero = false }: HomeClientProps) {
   const [categories, setCategories] = useState<any[]>([]);
   const [adsData] = useState<any[]>(initialAds);
   const [bestSellers] = useState<any[]>(initialBestSellers);
@@ -256,6 +259,7 @@ export default function HomeClient({ initialCategories, initialAds, initialBestS
   return (
     <div className="flex flex-col pb-24 md:pb-0">
       {/* ═══ Hero Section (Premium Layout) ═══ */}
+      {!hideHero && (
       <section className="relative w-full min-h-[80vh] flex items-center pt-24 pb-12 overflow-hidden bg-warm-900 border-b-4 border-primary">
         <div className="absolute inset-0 z-0">
           <Image
@@ -304,12 +308,26 @@ export default function HomeClient({ initialCategories, initialAds, initialBestS
               </Link>
               <Link href="/menu">
                 <motion.button
-                  className="px-8 py-4 rounded-full font-bold text-white bg-white/10 backdrop-blur-md border border-white/20 hover:bg-white/20 transition-colors shadow-[0_8px_32px_rgba(0,0,0,0.3)]"
+                  className="px-8 py-4 rounded-full font-bold text-white bg-white/10 backdrop-blur-md border border-white/20 hover:bg-white/20 transition-colors shadow-[0_8px_32px_rgba(0,0,0,0.3)] cursor-pointer"
                   whileTap={{ scale: 0.98 }}
                 >
                   View Menu
                 </motion.button>
               </Link>
+              <motion.button
+                type="button"
+                onClick={() => useEntryStore.getState().setHomeMode("mascot")}
+                className="inline-flex items-center gap-2.5 pl-2 pr-6 py-2 rounded-full font-bold text-warm-900 bg-[#fbf7f0] hover:bg-white border border-white/40 transition-colors shadow-[0_8px_32px_rgba(0,0,0,0.3)] cursor-pointer"
+                whileTap={{ scale: 0.98 }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/mascot/bunny-avatar.webp"
+                  alt=""
+                  className="w-9 h-9 rounded-full object-cover object-top bg-white border border-primary/25"
+                />
+                <span>Ask AI Host</span>
+              </motion.button>
             </div>
             
             <div className="mt-12 flex items-center gap-6 text-white/60">
@@ -444,17 +462,18 @@ export default function HomeClient({ initialCategories, initialAds, initialBestS
           {/* Mobile CTA */}
           <motion.div 
             initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.5 }}
-            className="lg:hidden col-span-1 flex justify-center pt-6 pb-2"
+            className="lg:hidden col-span-1 flex justify-center pt-4 pb-16"
           >
             <button 
               onClick={() => document.getElementById('categories-section')?.scrollIntoView({behavior: 'smooth'})} 
-              className="px-8 py-4 w-[80vw] max-w-[380px] rounded-2xl font-bold text-white bg-primary shadow-[0_8px_30px_rgba(227,24,55,0.4)] hover:shadow-primary/60 flex items-center justify-center gap-2 active:scale-95 transition-all outline-none"
+              className="px-8 py-4 w-[80vw] max-w-[380px] rounded-2xl font-bold text-white bg-primary shadow-[0_8px_30px_rgba(227,24,55,0.4)] hover:shadow-primary/60 flex items-center justify-center gap-2 active:scale-95 transition-all outline-none cursor-pointer"
             >
               Explore Varieties <ChevronRight className="w-5 h-5" />
             </button>
           </motion.div>
         </div>
       </section>
+      )}
 
       {/* ═══ USP Marquee ═══ */}
       <section className="w-full py-8 bg-white border-y border-warm-200/50 overflow-hidden">

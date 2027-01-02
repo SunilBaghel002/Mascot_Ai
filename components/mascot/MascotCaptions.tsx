@@ -20,7 +20,12 @@ export default function MascotCaptions({
   const log = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const body = log.current?.parentElement;
-    if (body) body.scrollTop = body.scrollHeight;
+    if (!body) return;
+    if ((history?.length ?? 0) > 1 || isBusy) {
+      body.scrollTop = body.scrollHeight;
+    } else {
+      body.scrollTop = 0;
+    }
   }, [history, isBusy, mascotReply]);
   if (history?.length)
     return (

@@ -5,6 +5,7 @@ import type { Message } from "@/lib/mascot-bridge/useMascotStore";
 import { RotateCcw, X, ChevronDown, ChevronUp } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import type { MascotMood, MascotQuickChip } from "@/types/mascot";
+import type { MascotViseme } from "@/lib/mascot-ui/textVisemeSync";
 import { MASCOT_MOOD_MAP } from "@/lib/mascot-ui/moodMeta";
 import MascotStage from "./MascotStage";
 import MascotCaptions from "./MascotCaptions";
@@ -18,6 +19,8 @@ interface MascotOverlayProps {
   onClose: () => void;
   mood: MascotMood;
   mouthOpen: number;
+  viseme?: MascotViseme;
+  jawScale?: number;
   isMicActive: boolean;
   isRecording: boolean;
   isUserSpeaking?: boolean;
@@ -42,6 +45,8 @@ export default function MascotOverlay({
   onClose,
   mood,
   mouthOpen,
+  viseme,
+  jawScale,
   isMicActive,
   isRecording,
   isUserSpeaking = false,
@@ -78,20 +83,28 @@ export default function MascotOverlay({
             md:bottom-6 md:right-6 md:left-auto md:w-[380px] md:rounded-[2rem]
             ${showExpanded ? "max-h-[78vh] md:max-h-[84vh]" : "max-h-[46vh] md:max-h-[70vh]"}`}
         >
-          {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3 border-b border-warm-100 shrink-0">
-            <div className="flex items-center gap-2">
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  mood === "error_offline" ? "bg-warning" : "bg-success animate-pulse"
-                }`}
-              />
+          {/* Header — matched to dark pizza-cafe hero & red brand accent */}
+          <div className="flex items-center justify-between px-4 py-3 bg-warm-900 text-white border-b-2 border-primary shrink-0">
+            <div className="flex items-center gap-2.5">
+              <div className="relative w-9 h-9 rounded-full bg-[#fbf7f0] border-2 border-primary/80 overflow-hidden shrink-0">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/mascot/bunny-avatar.webp"
+                  alt="Hello Pizza AI Host"
+                  className="w-full h-full object-cover object-top scale-110"
+                />
+                <span
+                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-warm-900 ${
+                    mood === "error_offline" ? "bg-warning" : "bg-success"
+                  }`}
+                />
+              </div>
               <div>
-                <p className="text-sm font-extrabold text-warm-900 leading-none">
-                  Pizzo Bot
+                <p className="text-sm font-extrabold text-white leading-none">
+                  Hello Pizza AI Host
                 </p>
-                <p className="text-[10px] font-bold text-warm-500 mt-0.5">
-                  {moodMeta.hindiStatus} • Hello Pizza AI
+                <p className="text-[10px] font-semibold text-warm-300 mt-0.5">
+                  {moodMeta.hindiStatus} • Live Ordering
                 </p>
               </div>
             </div>
@@ -101,7 +114,7 @@ export default function MascotOverlay({
                 type="button"
                 aria-label={isExpanded ? "Compact mascot drawer" : "Expand mascot drawer"}
                 onClick={() => setIsExpanded((v) => !v)}
-                className="md:hidden w-8 h-8 rounded-full bg-warm-100 hover:bg-warm-200 text-warm-600 flex items-center justify-center cursor-pointer"
+                className="md:hidden w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
               >
                 {showExpanded ? (
                   <ChevronDown className="w-4 h-4" />
@@ -109,15 +122,22 @@ export default function MascotOverlay({
                   <ChevronUp className="w-4 h-4" />
                 )}
               </button>
-              {onReset && <button type="button" aria-label="New conversation" disabled={isBusy} onClick={onReset}
-                className="w-8 h-8 rounded-full bg-warm-100 text-warm-600 flex items-center justify-center cursor-pointer">
-                <RotateCcw className="w-4 h-4" />
-              </button>}
+              {onReset && (
+                <button
+                  type="button"
+                  aria-label="New conversation"
+                  disabled={isBusy}
+                  onClick={onReset}
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors disabled:opacity-45"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
                 aria-label="Close mascot assistant"
                 onClick={onClose}
-                className="w-8 h-8 rounded-full bg-warm-100 hover:bg-warm-200 text-warm-600 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -129,9 +149,15 @@ export default function MascotOverlay({
             <MascotStage
               mood={mood}
               mouthOpen={mouthOpen}
+              viseme={viseme}
+              jawScale={jawScale}
               isMicActive={isMicActive}
               useFallbackSvg={useFallbackSvg}
-              size={expandedContent ? "sm" : "md"}
+              className={
+                expandedContent
+                  ? "!w-full !h-28 md:!h-36 shrink-0"
+                  : "!w-full !h-36 md:!h-56 shrink-0"
+              }
             />
 
             <MascotCaptions

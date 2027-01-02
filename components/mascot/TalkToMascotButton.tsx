@@ -2,7 +2,6 @@
 
 import { motion, useReducedMotion } from "framer-motion";
 import { Mic } from "lucide-react";
-import PizzoBotSvg from "./PizzoBotSvg";
 
 interface TalkToMascotButtonProps {
   onClick: () => void;
@@ -32,24 +31,29 @@ export default function TalkToMascotButton({
       <motion.button
         type="button"
         onClick={onClick}
-        aria-label="Talk to our Pizzo Bot mascot"
+        aria-label="Talk to our Hello Pizza AI Host"
         whileHover={prefersReducedMotion ? undefined : { scale: 1.04, y: -2 }}
         whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
-        className="group relative flex items-center gap-3 pl-2 pr-5 py-2 rounded-full bg-warm-900 text-white shadow-2xl border border-white/15 hover:bg-black transition-colors cursor-pointer"
+        className="group relative flex items-center gap-2.5 sm:gap-3 pl-1.5 pr-4 py-1.5 sm:pl-2 sm:pr-5 sm:py-2 rounded-full bg-warm-900 text-white shadow-[0_14px_32px_-8px_rgba(28,25,23,0.55)] border border-primary/40 hover:bg-black hover:border-primary/70 transition-colors cursor-pointer whitespace-nowrap"
       >
         {!prefersReducedMotion && (
           <span className="absolute inset-0 rounded-full border-2 border-primary/50 animate-ping opacity-25 pointer-events-none" />
         )}
-        <div className="w-11 h-11 rounded-full bg-warm-50 flex items-center justify-center overflow-hidden shrink-0 border-2 border-primary">
-          <PizzoBotSvg mood="idle" mouthOpen={12} isMicActive={false} className="w-12 h-12" />
+        <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#fbf7f0] flex items-center justify-center overflow-hidden shrink-0 border-2 border-primary">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/mascot/bunny-avatar.webp"
+            alt="Hello Pizza AI Host"
+            className="w-full h-full object-cover object-top scale-110"
+          />
         </div>
         <div className="text-left leading-tight">
-          <div className="flex items-center gap-1.5 text-sm font-extrabold tracking-tight">
+          <div className="flex items-center gap-1.5 text-[13px] sm:text-sm font-extrabold tracking-tight">
             <span>Talk to Our Mascot</span>
-            <Mic className="w-3.5 h-3.5 text-primary" />
+            <Mic className="w-3.5 h-3.5 text-primary shrink-0" />
           </div>
-          <span className="block text-[11px] font-medium text-warm-300">
-            बोलकर ऑर्डर करें • Hindi AI
+          <span className="block text-[10.5px] sm:text-[11px] font-medium text-warm-300">
+            बोलकर ऑर्डर करें • AI Host
           </span>
         </div>
       </motion.button>

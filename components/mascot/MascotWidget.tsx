@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
+import { useEntryStore } from "@/store/entry";
 import {
   cartItemsToMascotSnapshot,
   refreshDeliveryFeeFromLocation,
@@ -31,6 +32,7 @@ export default function MascotWidget() {
   const cartItems = useCartStore((s) => s.items);
   const removeCartItem = useCartStore((s) => s.removeItem);
   const locationCoords = useLocationStore((s) => s.coordinates);
+  const homeMode = useEntryStore((s) => s.homeMode);
 
   const isOpen = useMascotStore((s) => s.isOpen);
   const mood = useMascotStore((s) => s.mood);
@@ -69,6 +71,8 @@ export default function MascotWidget() {
   const {
     audioRef,
     mouthOpen,
+    viseme,
+    jawScale,
     openMascot,
     closeMascot,
     toggleRecord,
@@ -88,6 +92,9 @@ export default function MascotWidget() {
   }, [mounted, isOpen, orderType, locationCoords, cartItems]);
 
   if (!mounted) return null;
+
+  // Hide the floating widget on `/` when the Bunny AI Host is already live inside the Hero.
+  if (pathname === "/" && homeMode === "mascot") return null;
 
   const hideFloatingButton =
     pathname === "/checkout" || pathname?.startsWith("/order-confirmed");
@@ -220,6 +227,8 @@ export default function MascotWidget() {
         onClose={closeMascot}
         mood={mood}
         mouthOpen={mouthOpen}
+        viseme={viseme}
+        jawScale={jawScale}
         isMicActive={isRecording}
         isRecording={isRecording}
         isUserSpeaking={isUserSpeaking}

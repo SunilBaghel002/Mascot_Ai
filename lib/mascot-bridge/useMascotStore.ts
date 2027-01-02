@@ -59,6 +59,7 @@ const sessionSchema = z.object({
   lastCartId: z.uuid().optional(),
   lastUserTranscript: z.string(),
   retryId: z.uuid().optional(),
+  preferredLanguage: z.enum(["en", "hi", "hinglish"]).optional(),
 });
 type SavedSession = z.infer<typeof sessionSchema>;
 
@@ -177,6 +178,7 @@ export interface MascotStoreState extends SavedSession {
   }) => void;
   clearDeliveryInfo: () => void;
   setError: (code: MascotErrorCode | null, message: string | null) => void;
+  setPreferredLanguage: (lang: "en" | "hi" | "hinglish") => void;
   resetSession: () => void;
 }
 
@@ -229,6 +231,7 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
 
   errorCode: null,
   errorMessage: null,
+  preferredLanguage: "en",
 
   setOpen: (isOpen) => set({ isOpen }),
   setHasGreeted: (hasGreeted) => set({ hasGreeted }),
@@ -301,14 +304,20 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
       isDeliverable: true,
     }),
   setError: (errorCode, errorMessage) => set({ errorCode, errorMessage }),
+  setPreferredLanguage: (preferredLanguage) => {
+    set({ preferredLanguage });
+    saveSession();
+  },
   resetSession: () => {
     if (useMascotStore.getState().isBusy) return;
+    const prevLang = useMascotStore.getState().preferredLanguage ?? "en";
     useCartStore.getState().clearCart();
     useLocationStore.setState({ coordinates: null, address: null });
     set({
       ...useMascotStore.getInitialState(),
       sessionId: "mascot-" + crypto.randomUUID(),
       updatedAt: Date.now(),
+      preferredLanguage: prevLang,
       lastCartId: undefined,
       retryId: undefined,
       activeItemId: undefined,

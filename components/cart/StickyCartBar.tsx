@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ShoppingCart, ChevronRight } from "lucide-react";
 import { useCartStore } from "@/store/cart";
+import { useEntryStore } from "@/store/entry";
+import { useMascotStore } from "@/lib/mascot-bridge/useMascotStore";
 import { motion, AnimatePresence } from "framer-motion";
 import { useEffect, useState } from "react";
 
@@ -11,6 +13,8 @@ export default function StickyCartBar() {
   const items = useCartStore((s) => s.items);
   const getCartTotal = useCartStore((s) => s.getCartTotal);
   const getCartCount = useCartStore((s) => s.getCartCount);
+  const homeMode = useEntryStore((s) => s.homeMode);
+  const isMascotOpen = useMascotStore((s) => s.isOpen);
   const [mounted, setMounted] = useState(false);
   const pathname = usePathname();
 
@@ -23,7 +27,14 @@ export default function StickyCartBar() {
   const count = getCartCount();
   const total = getCartTotal();
 
-  if (pathname === "/cart" || pathname === "/checkout") return null;
+  // Hide on cart/checkout, and on `/` while the inline Voice Ordering Workspace already shows the live cart pill.
+  if (
+    pathname === "/cart" ||
+    pathname === "/checkout" ||
+    (pathname === "/" && homeMode === "mascot" && isMascotOpen)
+  ) {
+    return null;
+  }
 
   return (
     <AnimatePresence>

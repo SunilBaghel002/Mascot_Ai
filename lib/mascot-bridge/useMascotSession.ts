@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useLocationStore } from "@/store/location";
 import { splitTextForPipelinedTTS } from "@/lib/mascot/normalizer";
 import { useAudioLipSync } from "@/lib/mascot-ui/useAudioLipSync";
+import { buildGreetingForLanguage, getInitialChipsForLanguage } from "@/components/landing/copy";
 import type {
   MascotErrorCode,
   MascotQuickChip,
@@ -55,9 +56,24 @@ function buildInitialGreetingHindi(savedName: string): string {
   return `नमस्ते! ${periodHindi} — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?`;
 }
 
-export function useMascotSession() {
+export interface UseMascotSessionOptions {
+  onFilterMenuInline?: (args: {
+    categorySlug?: string;
+    categoryName?: string;
+    searchQuery?: string;
+    isVeg?: boolean;
+    maxPrice?: number;
+  }) => boolean;
+  onOpenItemInline?: (args: { menuItemId: string; itemName: string }) => boolean;
+}
+
+export function useMascotSession(options?: UseMascotSessionOptions) {
   const pathname = usePathname();
   const router = useRouter();
+  const optionsRef = useRef(options);
+  useEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
 
   // Audio playback & lip-sync refs
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -88,6 +104,8 @@ export function useMascotSession() {
 
   const {
     mouthOpen,
+    viseme,
+    jawScale,
     unlockAudioContext,
     attachAudioElement,
     stopLipSync,
@@ -230,7 +248,7 @@ export function useMascotSession() {
   }, []);
 
   const playBlobWithLipSync = useCallback(
-    async (blob: Blob, signal: AbortSignal): Promise<void> => {
+    async (blob: Blob, signal: AbortSignal, speechText?: string): Promise<void> => {
       const el = audioRef.current;
       if (!el || signal.aborted || useMascotStore.getState().isMuted) return;
 
@@ -264,7 +282,7 @@ export function useMascotSession() {
         el.play()
           .then(() => {
             if (!signal.aborted) {
-              void attachAudioElement(el);
+              void attachAudioElement(el, speechText);
             }
           })
           .catch(finish);
@@ -292,12 +310,12 @@ export function useMascotSession() {
         );
         const firstBlob = await chunkPromises[0];
         if (!abortCtrl.signal.aborted && firstBlob) {
-          await playBlobWithLipSync(firstBlob, abortCtrl.signal);
+          await playBlobWithLipSync(firstBlob, abortCtrl.signal, chunks[0]);
         }
         if (chunkPromises.length > 1 && !abortCtrl.signal.aborted) {
           const secondBlob = await chunkPromises[1];
           if (!abortCtrl.signal.aborted && secondBlob) {
-            await playBlobWithLipSync(secondBlob, abortCtrl.signal);
+            await playBlobWithLipSync(secondBlob, abortCtrl.signal, chunks[1]);
           }
         }
       } catch {
@@ -388,7 +406,16 @@ export function useMascotSession() {
       bumpInactivityTimer();
       isBusyRef.current = true;
       try {
-        const reply = await sendTurn(clean, { pathname: pathname || "/", navigate: url => router.push(url) }, retry);
+        const reply = await sendTurn(
+          clean,
+          {
+            pathname: pathname || "/",
+            navigate: (url) => router.push(url),
+            onFilterMenuInline: optionsRef.current?.onFilterMenuInline,
+            onOpenItemInline: optionsRef.current?.onOpenItemInline,
+          },
+          retry
+        );
         if (reply && mountedRef.current && useMascotStore.getState().isOpen) await speakHindi(reply);
         if (liveVoiceRef.current && mountedRef.current) useMascotStore.getState().setMood("listening");
       } finally {
@@ -656,24 +683,32 @@ export function useMascotSession() {
     await startLiveVoice();
   }, [bumpInactivityTimer, startLiveVoice, stopLiveVoice, unlockAudioContext]);
 
-  const openMascot = useCallback(() => {
+  const openMascot = useCallback((options?: { skipGreetingSpeech?: boolean }) => {
     void unlockAudioContext();
     useMascotStore.getState().hydrateSession();
     const mascot = useMascotStore.getState();
+    const lang = mascot.preferredLanguage ?? "en";
     mascot.setOpen(true);
     void loadDynamicInitialChips();
     bumpInactivityTimer();
 
     if (!mascot.hasGreeted) {
-      const greeting = buildInitialGreetingHindi(
-        useMascotStore.getState().savedName
-      );
+      const greeting =
+        lang === "hi"
+          ? buildInitialGreetingHindi(mascot.savedName)
+          : buildGreetingForLanguage(lang, mascot.savedName);
       mascot.setHasGreeted(true);
       mascot.setMood("greeting");
       mascot.setMascotReply(greeting);
-      useMascotStore.setState({ updatedAt: Date.now(), history: [{ id: crypto.randomUUID(), role: "assistant", text: greeting, time: Date.now() }] });
+      mascot.setQuickChips(getInitialChipsForLanguage(lang));
+      useMascotStore.setState({
+        updatedAt: Date.now(),
+        history: [{ id: crypto.randomUUID(), role: "assistant", text: greeting, time: Date.now() }],
+      });
       saveSession();
-      void speakHindi(greeting);
+      if (!options?.skipGreetingSpeech) {
+        void speakHindi(greeting);
+      }
     }
   }, [bumpInactivityTimer, loadDynamicInitialChips, speakHindi, unlockAudioContext]);
 
@@ -764,6 +799,8 @@ export function useMascotSession() {
   return {
     audioRef,
     mouthOpen,
+    viseme,
+    jawScale,
     openMascot,
     closeMascot,
     toggleRecord,
