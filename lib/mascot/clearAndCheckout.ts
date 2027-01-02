@@ -5,17 +5,17 @@ import type {
 } from "@/types/mascot";
 
 // Full clear-cart commands (Hindi / Hinglish / English)
+// STRICT: Bare "नहीं" / "कुछ नहीं चाहिए" (declining an upsell or topping!) MUST NEVER wipe the cart!
 const CLEAR_CART_EXACT_REGEX =
-  /(?:\b(?:clear\s+(?:my\s+)?cart|empty\s+(?:my\s+)?cart|cart\s+(?:ko\s+)?(?:bilkul\s+)?(?:empty|khali|clear|saaf)\s*(?:kar\s*do|karo)?|sab\s+(?:kuch\s+)?(?:hata|delete|remove|cancel|saaf)\s*(?:kar\s*do|karo)?|order\s+cancel\s*(?:kar\s*do|karo)?|cancel\s+(?:my\s+)?order|kuch\s+nahi\s+chahiye|start\s+over|reset\s+(?:cart|order))\b|कार्ट\s*(?:को\s*)?(?:बिल्कुल\s*)?(?:खाली|empty|क्लियर|साफ़)\s*(?:कर\s*दो|करो)|कुछ\s+नहीं\s+चाहिए|सब\s*(?:कुछ\s*)?(?:हटा|डिलीट|कैंसल)\s*(?:कर\s*दो|करो)|नया\s*ऑर्डर\s*शुरू\s*करो|ऑर्डर\s*कैंसल\s*(?:कर\s*दो|करो))/i;
+  /(?:\b(?:clear\s+(?:my\s+)?cart|empty\s+(?:my\s+)?cart|cart\s+(?:ko\s+)?(?:bilkul\s+)?(?:empty|khali|clear|saaf)\s*(?:kar\s*do|karo)?|sab\s+(?:kuch\s+)?(?:hata|delete|remove|cancel|saaf)\s*(?:kar\s*do|karo|do)|order\s+cancel\s*(?:kar\s*do|karo)?|cancel\s+(?:my\s+)?order|start\s+over|reset\s+(?:my\s+)?(?:cart|order))\b|कार्ट\s*(?:को\s*)?(?:बिल्कुल\s*)?(?:खाली|empty|क्लियर|साफ़|साफ)\s*(?:कर\s*दो|करो|कर\s*दीजिए)?|सब\s*(?:कुछ\s*)?(?:हटा|डिलीट|कैंसल|साफ़|साफ)\s*(?:कर\s*दो|दो|करो|कर\s*दीजिए)|नया\s*ऑर्डर\s*शुरू\s*करो|ऑर्डर\s*कैंसल\s*(?:कर\s*दो|करो|कर\s*दीजिए))/i;
 
 // "Keep only X / wipe everything else and just give me X"
+// STRICT: Bare "मुझे बस आलू टिक्की बर्गर चाहिए" MUST NEVER wipe the cart!
 const KEEP_ONLY_PATTERNS: readonly RegExp[] = [
   /(?:baaki\s+sab\s+(?:hata|remove|delete|cancel)\s*(?:do|kar\s*do)?[\s,]+(?:sirf|bas|only)\s+)(.+?)(?:\s+(?:chahiye|de\s*do|kar\s*do|rakho|bas|pizza))?$/i,
   /(?:clear\s+everything\s+(?:and\s+)?(?:just\s+)?(?:give\s+me|order|add)\s+(?:a\s+|an\s+|1\s+)?)(.+)$/i,
-  /(?:mujhe\s+bas\s+itna\s+hi\s+kar\s*do\s+ki\s+)(.+?)(?:\s+chahiye|\s+bas|\s+aur\s+kuch\s+mat\s+do|[,।]|$)/i,
-  /(?:मुझे\s+बस\s+(?:इतना\s+ही\s+कर\s+दो\s+कि\s+)?)(.+?)(?:\s+चाहिए|\s+बस|\s+और\s+कुछ\s+मत\s+दो|[,।]|$)/i,
   /(?:बाकी\s+सब\s+हटा\s+दो[\s,]+(?:सिर्फ़|सिर्फ|बस)\s+)(.+?)(?:\s+चाहिए|\s+दे\s+दो|\s+कर\s+दो|[।]|$)/i,
-  /(?:only\s+keep\s+|just\s+give\s+me\s+(?:a\s+|1\s+)?)(.+?)(?:\s*,?\s*(?:nothing\s+else|aur\s+kuch\s+mat\s+do)|$)/i,
+  /(?:only\s+keep\s+)(.+?)(?:\s*,?\s*(?:nothing\s+else|aur\s+kuch\s+mat\s+do)|$)/i,
 ];
 
 /**
@@ -26,7 +26,7 @@ export function extractKeepOnlyOrderText(transcript: string): string | null {
   const clean = transcript.replace(/[!.]+$/g, "").trim();
   if (!clean) return null;
   const hasWipeCue =
-    /(?:aur\s+kuch\s+mat\s+do|और\s+कुछ\s+मत\s+दो|baaki\s+sab\s+(?:hata|remove|delete)|बाकी\s+सब\s+हटा|clear\s+everything|nothing\s+else|mujhe\s+bas\s+.*chahiye|मुझे\s+बस\s+.*चाहिए|only\s+keep)/i.test(
+    /(?:baaki\s+sab\s+(?:hata|remove|delete)|बाकी\s+सब\s+हटा|clear\s+everything|only\s+keep)/i.test(
       clean
     );
   if (!hasWipeCue) return null;
@@ -44,6 +44,33 @@ export function extractKeepOnlyOrderText(transcript: string): string | null {
   return null;
 }
 
+export const DECLINE_CONFIRMATION_REPLY_HINDI =
+  "ठीक है, अभी कन्फ़र्म नहीं किया — बताइए कुछ और जोड़ना है, कुछ बदलना है, या ऑर्डर कैंसिल करना है?";
+
+export const POST_CANCEL_CONFIRM_BLOCK_REPLY_HINDI =
+  "आपका पिछला ऑर्डर कैंसिल हो चुका है और अभी कार्ट खाली है — बताइए, क्या नया ऑर्डर शुरू करें?";
+
+const DECLINE_CONFIRMATION_REGEX =
+  /^\s*(?:nahi|nahin|nhi|no|nope|naa|ruko|rukiye|wait|hold\s+on|stop|abhi\s+nahi|confirm\s+mat\s+kar(?:o|na)?|mat\s+kar(?:o|na)?|ek\s+minute|ek\s+second|not\s+yet|don'?t\s+confirm|नहीं|नही|रुको|रुकिए|अभी\s+नहीं|कन्फ़र्म\s+मत\s+कर(?:ो|ना)?|मत\s+कर(?:ो|ना)?|एक\s+मिनट|एक\s+सेकंड)\s*[.!।?,]*$/i;
+
+/**
+ * Returns true when the user declines/pauses confirmation at FINAL_SUMMARY
+ * (e.g. "नहीं", "no", "ruko", "wait", "abhi nahi") WITHOUT asking to cancel/empty the cart!
+ */
+export function isDeclineConfirmation(transcript: string): boolean {
+  const clean = transcript.trim();
+  if (!clean) return false;
+  if (CLEAR_CART_EXACT_REGEX.test(clean)) return false;
+  return DECLINE_CONFIRMATION_REGEX.test(clean);
+}
+
+/**
+ * Returns true ONLY for explicit cancel/empty-cart orders (NEVER bare "नहीं"!).
+ */
+export function isExplicitCancelOrder(transcript: string): boolean {
+  return isClearCartCommand(transcript);
+}
+
 /**
  * High-priority deterministic check for clear-cart commands.
  * Runs BEFORE customizationQueue & multiItemCatcher so zombie queue cards can NEVER hijack it!
@@ -51,6 +78,8 @@ export function extractKeepOnlyOrderText(transcript: string): string | null {
 export function isClearCartCommand(transcript: string): boolean {
   const clean = transcript.trim();
   if (!clean) return false;
+  // Bare "नहीं" / "no" is NEVER a cancel/clear-cart command!
+  if (DECLINE_CONFIRMATION_REGEX.test(clean)) return false;
   // Don't treat "keep only Margherita" as a pure wipe — handled by extractKeepOnlyOrderText
   if (extractKeepOnlyOrderText(clean)) return false;
   return CLEAR_CART_EXACT_REGEX.test(clean);
@@ -129,21 +158,17 @@ export function buildCheckoutPaymentPrompt(orderType: MascotOrderType): {
   }
   if (orderType === "DELIVERY") {
     return {
-      replyHindi: "डिलीवरी पर Cash करेंगे या UPI?",
-      chips: [
-        { id: "pay-cod", label: "Cash on Delivery", value: "Cash on Delivery" },
-        { id: "pay-upi-del", label: "UPI on Delivery", value: "UPI on Delivery" },
-      ],
-      needsUserChoice: true,
+      replyHindi: "अभी ऑनलाइन पेमेंट चालू नहीं है — आप डिलीवरी पर पेमेंट कर दीजिएगा।",
+      chips: [],
+      needsUserChoice: false,
+      defaultMethod: "COD",
     };
   }
   // PICKUP
   return {
-    replyHindi: "पिकअप पर काउंटर पे पेमेंट करेंगे या अभी UPI से?",
-    chips: [
-      { id: "pay-pk-counter", label: "Counter Par Pickup Ke Time", value: "Counter par pickup ke time" },
-      { id: "pay-pk-upi", label: "Abhi Number/UPI Par", value: "Abhi number UPI par" },
-    ],
-    needsUserChoice: true,
+    replyHindi: "ठीक है, पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा।",
+    chips: [],
+    needsUserChoice: false,
+    defaultMethod: "PICKUP_PAY_AT_COUNTER",
   };
 }

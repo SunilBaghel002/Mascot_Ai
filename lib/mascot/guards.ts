@@ -132,6 +132,7 @@ interface SessionRecord {
   createdAt: number;
   lastActivityAt: number;
   consecutiveEnglishTurns?: number;
+  lastOrderCancelled?: boolean;
 }
 
 export interface SessionGuardResult {
@@ -383,13 +384,40 @@ export function getConfirmationTokenRecord(token: string): TokenRecord | undefin
   return tokenRegistry.get(token);
 }
 
+export function markSessionOrderCancelled(
+  sessionId: string,
+  cancelled: boolean
+): void {
+  const now = Date.now();
+  let rec = sessionStore.get(sessionId);
+  if (!rec) {
+    rec = {
+      turns: 0,
+      createdAt: now,
+      lastActivityAt: now,
+      lastOrderCancelled: cancelled,
+    };
+    sessionStore.set(sessionId, rec);
+    return;
+  }
+  rec.lastOrderCancelled = cancelled;
+}
+
+export function isSessionOrderCancelled(sessionId: string): boolean {
+  return Boolean(sessionStore.get(sessionId)?.lastOrderCancelled);
+}
+
 /**
- * Invalidates all unconsumed "issued" tokens for a session (called on any cart/customer edit).
+ * Invalidates ALL unconsumed "issued" AND "in_flight" tokens for a session
+ * (called on any cart/customer edit, confirmation decline, or explicit cancel).
  */
 export function invalidateSessionConfirmationTokens(sessionId: string): number {
   let count = 0;
   for (const entry of tokenRegistry.values()) {
-    if (entry.sessionId === sessionId && entry.status === "issued") {
+    if (
+      entry.sessionId === sessionId &&
+      (entry.status === "issued" || entry.status === "in_flight")
+    ) {
       entry.status = "invalidated";
       count++;
     }

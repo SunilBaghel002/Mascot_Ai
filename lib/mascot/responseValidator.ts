@@ -95,6 +95,58 @@ export interface RuleEnforcementResult {
   rulesApplied: string[];
 }
 
+const SCREEN_CLAIM_REGEX =
+  /(?:स्क्रीन\s*पर|दिखा\s*दिए|दिखा\s*दिया|दिख\s*रहे\s*हैं|दिख\s*रही\s*हैं|\bscreen\s*par\b|\bon\s+(?:your\s+)?screen\b)/i;
+
+/**
+ * Visual-Voice Truth Lock:
+ * NEVER let the bot claim "स्क्रीन पर दिख रहे हैं" / "दिखा दिए" unless the response
+ * ACTUALLY carries a matching visual payload (`categoryPickers`, `customizationQueue`,
+ * `openCart`, `showOrderSummary`, `checkoutFlow.inCheckout`, or `filterMenu`).
+ * Rewrites the false screen claim cleanly if zero visual payload is attached!
+ */
+export function enforceVisualVoiceTruth(params: {
+  replyTextHindi: string;
+  toolCalls: MascotToolCall[];
+  hasPickers?: boolean;
+  hasCustomizationQueue?: boolean;
+  inCheckout?: boolean;
+}): { text: string; corrected: boolean } {
+  const original = (params.replyTextHindi ?? "").trim();
+  if (!original || !SCREEN_CLAIM_REGEX.test(original)) {
+    return { text: original, corrected: false };
+  }
+  const hasToolVisual = params.toolCalls.some(
+    (t) =>
+      t.name === "filterMenu" ||
+      t.name === "openItemOptions" ||
+      t.name === "openCart" ||
+      t.name === "showOrderSummary" ||
+      t.name === "requestOrderConfirmation"
+  );
+  if (
+    hasToolVisual ||
+    params.hasPickers ||
+    params.hasCustomizationQueue ||
+    params.inCheckout
+  ) {
+    return { text: original, corrected: false };
+  }
+  const rewritten = original
+    .replace(
+      /(?:ऑप्शन\s*)?स्क्रीन\s*पर\s*(?:दिखा\s*दिए\s*हैं|दिखा\s*दिया\s*है|दिख\s*रहे\s*हैं|दिख\s*रही\s*हैं|हैं)\s*(?:[—-]\s*कौन\s*सा\s*चाहिए\??)?/gi,
+      "बताइए कौन सा चाहिए?"
+    )
+    .replace(/स्क्रीन\s*पर/gi, "")
+    .replace(/कौन\s*सा\s*चाहिए\?\s*—\s*कौन\s*सा\s*चाहिए\??/gi, "कौन सा चाहिए?")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return {
+    text: rewritten || "जी, बताइए आपको कौन सा ऑप्शन चाहिए?",
+    corrected: true,
+  };
+}
+
 export function isExplicitPriceQuery(transcript: string): boolean {
   return /(?:kitne\s+ka|kitna\s+hua|price\s+kya|what(?:'s|\s+is)\s+the\s+price|rate\s+batao|cost\b|bill\s+kitna|total\s+kitna|कितने\s+का|कितना\s+हुआ|कीमत|रेट|प्राइस|टोटल\s+कितना)/i.test(
     transcript
@@ -136,14 +188,23 @@ export function compressSpokenReply(params: {
     transcript,
     state,
     hasGroupedPhoneReadback = false,
-    maxRoutineChars = 115,
-    maxDetailChars = 160,
+    maxRoutineChars = 200,
+    maxDetailChars = 260,
   } = params;
-  const original = (params.text ?? "").replace(/\s+/g, " ").trim();
-  if (!original) return { text: "", compressed: false };
+  const rawOriginal = (params.text ?? "").replace(/\s+/g, " ").trim();
+  if (!rawOriginal) return { text: "", compressed: false };
 
   const detailed = userAskedForDetails(transcript, state, hasGroupedPhoneReadback);
-  let out = original;
+  let out = rawOriginal
+    // Collapse accidental duplicate "Self Pickup या Pickup" / "सेल्फ पिकअप या पिकअप" stutters!
+    .replace(
+      /(?:सेल्फ\s*पिकअप|self\s*pickup)\s*(?:या|or|,|\/)\s*(?:पिकअप|pickup)/gi,
+      "Self Pickup"
+    )
+    .replace(
+      /(?:पिकअप|pickup)\s*(?:या|or|,|\/)\s*(?:सेल्फ\s*पिकअप|self\s*pickup)/gi,
+      "Self Pickup"
+    );
 
   if (!detailed) {
     // Strip parenthetical price/total dumps like "(₹710)", "(कुल 4648 रुपये)", "(99 रुपये)"
@@ -168,7 +229,7 @@ export function compressSpokenReply(params: {
     out = trimmed.text;
   }
 
-  return { text: out, compressed: out !== original };
+  return { text: out, compressed: out !== rawOriginal };
 }
 
 /**
@@ -222,15 +283,22 @@ export function enforceShortReply(text: string, maxSentences = 2, maxChars = 260
   let trimmed = sentences.length > maxSentences;
 
   if (result.length > maxChars) {
+    // NEVER slice Hindi speech mid-word or mid-clause!
+    // Trim strictly at the last complete sentence terminator (।, ?, !).
     const sliced = result.slice(0, maxChars);
-    const lastBoundary = Math.max(
+    const lastSentenceEnd = Math.max(
       sliced.lastIndexOf("।"),
       sliced.lastIndexOf("!"),
-      sliced.lastIndexOf("?"),
-      sliced.lastIndexOf(" ")
+      sliced.lastIndexOf("?")
     );
-    result = (lastBoundary > maxChars * 0.5 ? sliced.slice(0, lastBoundary) : sliced).trim();
-    trimmed = true;
+    if (lastSentenceEnd >= 12) {
+      result = sliced.slice(0, lastSentenceEnd + 1).trim();
+      trimmed = true;
+    } else if (sentences.length >= 1) {
+      // If Sentence 1 itself exceeds maxChars, keep Sentence 1 COMPLETE instead of chopping it!
+      result = sentences[0]!;
+      trimmed = sentences.length > 1;
+    }
   }
 
   return { text: result, trimmed };

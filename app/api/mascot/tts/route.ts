@@ -133,6 +133,7 @@ export async function POST(request: NextRequest) {
           "X-Mascot-Sample-Rate": String(sampleRate),
           "X-Mascot-Sanitized-Length": String(sanitizedText.length),
           "X-Mascot-Latency-Ms": String(latencyMs),
+          "Server-Timing": `tts;dur=${latencyMs.toFixed(1)}, total;dur=${latencyMs.toFixed(1)}`,
         },
       });
     }
@@ -180,6 +181,7 @@ export async function POST(request: NextRequest) {
         "X-Mascot-Sample-Rate": String(result.sampleRateUsed),
         "X-Mascot-Sanitized-Length": String(sanitizedText.length),
         "X-Mascot-Latency-Ms": String(result.latencyMs),
+        "Server-Timing": `tts;dur=${result.latencyMs.toFixed(1)}, total;dur=${(Date.now() - startedAt).toFixed(1)}`,
       },
     });
   } catch (error) {

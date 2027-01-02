@@ -18,8 +18,18 @@ export interface RecommendedItemMemory {
   reason?: string; // e.g. "multiple_addons", "most_expensive", "mentioned"
 }
 
+export interface PendingOfferMemory {
+  requestedName: string;
+  suggestedItem: {
+    menuItemId: string;
+    itemName: string;
+    startingPrice: number;
+  };
+}
+
 export interface SessionWorkingMemory {
   lastRecommendedItems: RecommendedItemMemory[]; // max 4 most recent
+  pendingOffer?: PendingOfferMemory | null;
   lastDisplayedCategory?: string | null;
   lastSearchQuery?: string | null;
   userPreferences: {
@@ -53,6 +63,7 @@ const workingMemoryStore = new Map<string, StoredMemoryRecord>();
 export function createEmptyWorkingMemory(): SessionWorkingMemory {
   return {
     lastRecommendedItems: [],
+    pendingOffer: null,
     lastDisplayedCategory: null,
     lastSearchQuery: null,
     userPreferences: {},
@@ -400,6 +411,7 @@ export function updateWorkingMemory(params: {
 
   return {
     lastRecommendedItems: nextRecs,
+    pendingOffer: memory.pendingOffer ?? null,
     lastDisplayedCategory,
     lastSearchQuery,
     userPreferences: nextPrefs,
@@ -415,6 +427,12 @@ export function updateWorkingMemory(params: {
 export function formatWorkingMemoryForPrompt(memory?: SessionWorkingMemory | null): string {
   if (!memory) return "NONE";
   const parts: string[] = [];
+  if (memory.pendingOffer) {
+    const o = memory.pendingOffer;
+    parts.push(
+      `PendingOffer: requested="${o.requestedName}" (unavailable), offered="${o.suggestedItem.itemName}" [id=${o.suggestedItem.menuItemId},₹${o.suggestedItem.startingPrice}]`
+    );
+  }
   if (memory.lastRecommendedItems.length > 0) {
     const recs = memory.lastRecommendedItems
       .slice(0, 3)

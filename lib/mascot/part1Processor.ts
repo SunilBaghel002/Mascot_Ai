@@ -107,8 +107,138 @@ function buildTargetClauseText(transcript: string, isRemoving: boolean): string 
   return transcript.toLowerCase();
 }
 
-const DOUBLE_REGEX = /\b(?:double|2x|twice|do\s+baar)\b|डबल|दोगुना/i;
-const TRIPLE_REGEX = /\b(?:triple|3x|teen\s+baar)\b|ट्रिपल/i;
+const DOUBLE_REGEX =
+  /\b(?:double|2x|twice|do\s+baar|do\s+(?:cheese|slice|extra|jalapeno|paneer|olive|dip))\b|डबल|दोगुना|दो\s+(?:बार|चीज़|चीज|स्लाइस|एक्स्ट्रा|पनीर|ऑलिव|डिप)/i;
+const TRIPLE_REGEX = /\b(?:triple|3x|teen\s+baar|teen)\b|ट्रिपल|तीन\s*(?:बार)?/i;
+const FOUR_QTY_REGEX = /\b(?:4x|four|char|chaar|4)\b|चार|४/i;
+const FIVE_QTY_REGEX = /\b(?:5x|five|paanch|panch|5)\b|पांच|पाँच|५/i;
+
+const HINDI_CART_ITEM_TOKENS: Array<[RegExp, string]> = [
+  [/अनियन/g, "onion"],
+  [/ब्लेंड/g, "blend"],
+  [/स्वीट\s*कॉर्न|कॉर्न/g, "corn"],
+  [/पनीर/g, "paneer"],
+  [/मार्गरीटा|मार्गरिटा/g, "margherita"],
+  [/फार्महाउस|फार्म\s*हाउस/g, "farmhouse"],
+  [/महाराजा/g, "maharaja"],
+  [/इटैलियन/g, "italian"],
+  [/थिन\s*क्रस्ट/g, "thin crust"],
+  [/मखनी/g, "makhani"],
+  [/आलू\s*टिक्की/g, "aloo tikki"],
+  [/आलू/g, "aloo"],
+  [/टिक्की/g, "tikki"],
+  [/तंदूरी/g, "tandoori"],
+  [/वेज/g, "veg"],
+  [/मिक्स/g, "mix"],
+  [/शिमला/g, "capsicum"],
+  [/टमाटर/g, "tomato"],
+  [/मशरूम/g, "mushroom"],
+  [/पेरी\s*पेरी|पेरी/g, "peri peri"],
+  [/चीज़ी|चीजी/g, "cheesy"],
+  [/पिज़्ज़ा|पिज्जा/g, "pizza"],
+  [/बर्गर/g, "burger"],
+  [/फ्राइज़|फ्राइज/g, "fries"],
+  [/पास्ता/g, "pasta"],
+  [/सैंडविच/g, "sandwich"],
+  [/कोक/g, "coke"],
+  [/प्लेन/g, "plain"],
+];
+
+/**
+ * Strips negated self-corrections so phrases like:
+ *   - "एक्स्ट्रा स्लाइस नहीं एक्स्ट्रा चीज़" -> "एक्स्ट्रा चीज़"
+ *   - "मतलब cheese slice nahi, extra cheese" -> "extra cheese"
+ * NEVER let the rejected word block or override the corrected choice!
+ */
+export function stripNegatedCorrections(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(
+      /(?:मतलब\s+)?(?:एक\s+|a\s+|an\s+|one\s+)?(?:extra\s+slice|cheese\s+slice|slice|extra\s+cheese|cheesy\s+dip|mushroom|olives?|jalapenos?|paneer|corn|onion|tomato|capsicum|एक्स्ट्रा\s*स्लाइस|चीज़\s*स्लाइस|चीज\s*स्लाइस|स्लाइस|एक्स्ट्रा\s*चीज़|एक्स्ट्रा\s*चीज|चीज़ी\s*डिप|मशरूम|ऑलिव|जलापेनो|पनीर|कॉर्न)\s+(?:नहीं|नही|मत|nahi|nahin|not|no)\s*[,।\-–—]*\s*/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Resolves which item INSIDE `cartSnapshot` the customer is referring to
+ * (handling Hindi/Devanagari + English food nouns).
+ * NEVER returns any item outside `cartSnapshot`!
+ */
+export function resolveTargetCartLine(
+  transcript: string,
+  cartSnapshot: MascotChatRequest["cartSnapshot"]
+) {
+  if (cartSnapshot.length === 0) return null;
+  if (cartSnapshot.length === 1) return cartSnapshot[0]!;
+
+  let norm = transcript.toLowerCase();
+  for (const [re, en] of HINDI_CART_ITEM_TOKENS) {
+    norm = norm.replace(re, ` ${en} `);
+  }
+  const queryTokens = new Set(
+    norm
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 3)
+  );
+
+  const generic = new Set(["pizza", "burger", "fries", "pasta", "sandwich", "coke", "with", "extra", "cheese", "blend"]);
+  let bestLine = cartSnapshot[cartSnapshot.length - 1]!;
+  let bestScore = 0;
+
+  for (let i = cartSnapshot.length - 1; i >= 0; i--) {
+    const line = cartSnapshot[i]!;
+    const itemTokens = line.name
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 3);
+
+    let score = 0;
+    for (const it of itemTokens) {
+      if (queryTokens.has(it)) {
+        score += generic.has(it) ? 1 : 3;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLine = line;
+    }
+  }
+
+  return bestLine;
+}
+
+function matchesSpokenAddOn(targetText: string, aoName: string): boolean {
+  const cleanedText = stripNegatedCorrections(targetText).toLowerCase();
+  const aoLower = aoName.toLowerCase().trim();
+  const hasSliceInText = /slice|स्लाइस/i.test(cleanedText);
+  if (aoLower.includes("cheese slice") || aoLower.includes("slice")) {
+    return hasSliceInText || /cheese\s*slice|चीज़\s*स्लाइस|चीज\s*स्लाइस/i.test(cleanedText);
+  }
+  if (hasSliceInText && aoLower.includes("cheese") && !aoLower.includes("slice")) {
+    // When user specifically asked for "Cheese Slice" (not negated), don't confuse with generic "Extra Cheese"!
+    return false;
+  }
+  return (
+    cleanedText.includes(aoLower) ||
+    (aoLower.includes("olive") && /olive|ऑलिव/i.test(cleanedText)) ||
+    (aoLower.includes("extra cheese") && /extra\s+cheese|एक्स्ट्रा\s*चीज़|एक्स्ट्रा\s*चीज|चीज़|चीज/i.test(cleanedText)) ||
+    (aoLower.includes("cheese") && !aoLower.includes("dip") && /cheese|चीज़|चीज/i.test(cleanedText)) ||
+    (aoLower.includes("dip") && /dip|डिप/i.test(cleanedText)) ||
+    (aoLower.includes("jalapeno") && /jalapeno|जलापेनो|जलापिनो/i.test(cleanedText)) ||
+    (aoLower.includes("mushroom") && /mushroom|मशरूम/i.test(cleanedText)) ||
+    (aoLower.includes("corn") && /corn|कॉर्न/i.test(cleanedText)) ||
+    (aoLower.includes("capsicum") && /capsicum|शिमला/i.test(cleanedText)) ||
+    (aoLower.includes("paneer") && /paneer|पनीर/i.test(cleanedText)) ||
+    (aoLower.includes("onion") && /onion|प्याज़|प्याज/i.test(cleanedText)) ||
+    (aoLower.includes("tomato") && /tomato|टमाटर/i.test(cleanedText)) ||
+    (aoLower.includes("paprika") && /paprika|पैप्रिका/i.test(cleanedText)) ||
+    (aoLower.includes("patty") && /patty|पैटी/i.test(cleanedText))
+  );
+}
 
 const NO_ADDON_REGEX =
   /(?:koi\s+(?:bhi\s+)?(?:add[\s-]*ons?|toppings?|extras?)?\s*nahi|bina\s+(?:kisi\s+)?(?:add[\s-]*ons?|ऐड[\s-]*ऑन|toppings?|extras?|टॉपिंग)|(?:add[\s-]*ons?|ऐड[\s-]*ऑन|toppings?|टॉपिंग).{0,18}(?:ke\s+bina|के\s*बिना|bina|बिना|nahi|नहीं|mat|मत|chhod|chhor|छोड़|skip|स्किप|rehne|रहने|hata|हटा|no\b)|without\s+(?:any\s+)?(?:add[\s-]*ons?|toppings?|extras?)|no\s+(?:add[\s-]*ons?|toppings?|extras?)|plain|normal|simple|skip|nothing\s+else|don'?t\s+add\s+(?:anything|any)|kuch\s+(?:aur\s+)?nahi|nahi\s+chahiye|(?:aise|waise|vaise)\s+hi(?:\s+(?:jod[h]?|add|daal|dal|kar|de|rakh))?|chhod\s*do|rehne\s*do|just\s+add(?:\s+it)?|add\s+as\s+(?:it\s+)?is|as\s+is|confirm\s+card|done\b|कोई\s*(?:भी\s*)?(?:ऐड[\s-]*ऑन|add[\s-]*on|टॉपिंग|एक्स्ट्रा)?\s*नहीं|बिना\s*(?:किसी\s*)?(?:ऐड[\s-]*ऑन|add[\s-]*on|टॉपिंग|एक्स्ट्रा)|(?:ऐसे|वैसे)\s*ही\s*(?:जोड़|डाल|ऐड|कर|दे|रख)?|छोड़\s*दो|रहने\s*दो|मत\s*(?:डालो|लगाओ|जोड़ो|ऐड)|नहीं\s*चाहिए|कुछ\s*(?:और\s*)?नहीं|^\s*(?:no|nope|nah|nahi|nahin|नहीं|ना|skip|done|plain|ok|okay)\s*[.!।,\s]*$)/i;
@@ -126,6 +256,8 @@ const PRICE_CRITERIA_INTENT_REGEX =
   /(?:most\s+expensive|costliest|highest\s+price|priciest|cheapest|lowest\s+price|sabse\s+mehanga|sabse\s+mehnga|sabse\s+sasta|budget|best\s+value|सबसे\s*महंगा|सबसे\s*महँगा|सबसे\s*सस्ता)/i;
 
 function detectAddOnMultiplier(transcript: string): number {
+  if (FIVE_QTY_REGEX.test(transcript)) return 5;
+  if (FOUR_QTY_REGEX.test(transcript)) return 4;
   if (TRIPLE_REGEX.test(transcript)) return 3;
   if (DOUBLE_REGEX.test(transcript)) return 2;
   return 1;
@@ -342,17 +474,7 @@ export function applyPart1PostProcessing(params: {
         const ops: MascotAddOnOperation[] = [];
 
         for (const ao of compatible) {
-          const aoLower = ao.name.toLowerCase();
-          const mentioned =
-            targetText.includes(aoLower) ||
-            (aoLower.includes("olive") && /olive|ऑलिव/i.test(targetText)) ||
-            (aoLower.includes("cheese") && /cheese|चीज़/i.test(targetText) && !/cheesy\s+dip/i.test(targetText)) ||
-            (aoLower.includes("dip") && /dip|डिप/i.test(targetText)) ||
-            (aoLower.includes("jalapeno") && /jalapeno|जलापेनो/i.test(targetText)) ||
-            (aoLower.includes("mushroom") && /mushroom|मशरूम/i.test(targetText)) ||
-            (aoLower.includes("corn") && /corn|कॉर्न/i.test(targetText)) ||
-            (aoLower.includes("capsicum") && /capsicum|शिमला/i.test(targetText)) ||
-            (aoLower.includes("paneer") && /paneer|पनीर/i.test(targetText));
+          const mentioned = matchesSpokenAddOn(targetText, ao.name);
           if (!mentioned) continue;
           if (isRemoving) {
             const existsOnLine = cartLine.addOns.some((c) => c.id === ao.addOnId);
@@ -417,12 +539,19 @@ export function applyPart1PostProcessing(params: {
           });
           const hasRemove = ops.some((op) => op.action === "remove");
           const hasAdd = ops.some((op) => op.action === "add" || op.action === "set_quantity");
-          void calc;
+          const addedLabel = ops
+            .filter((op) => op.action !== "remove")
+            .map((op) => `${op.quantity && op.quantity > 1 ? `${op.quantity}× ` : ""}${op.name}`)
+            .join(" और ");
+          const removedLabel = ops
+            .filter((op) => op.action === "remove")
+            .map((op) => op.name)
+            .join(" और ");
           const reply = hasRemove && !hasAdd
-            ? "हो गया, वो टॉपिंग हटा दी है! कुछ और बदलना है?"
+            ? `हो गया, ${cartLine.name} से ${removedLabel} हटा दी है (नया कुल ₹${calc.lineTotal})।`
             : hasAdd && !hasRemove
-              ? "हो गया, टॉपिंग अपडेट कर दी है! कुछ और बदलना है?"
-              : "हो गया, टॉपिंग्स अपडेट कर दी हैं! कुछ और बदलना है?";
+              ? `जी, ${cartLine.name} में ${addedLabel} जोड़ दिया है (नया कुल ₹${calc.lineTotal})!`
+              : `हो गया, ${cartLine.name} की टॉपिंग्स अपडेट हो गई हैं (नया कुल ₹${calc.lineTotal})!`;
           response = {
             ...response,
             replyTextHindi: reply,
@@ -435,7 +564,9 @@ export function applyPart1PostProcessing(params: {
   }
 
   // Validate any modifyCartItemAddOns tool call strictly against DB add-on pricing
+  // ZERO-LIE GUARD: Never say "टॉपिंग्स अपडेट कर दी हैं" if safeOps ended up empty!
   const validatedModifyCalls: MascotToolCall[] = [];
+  let droppedInvalidModifyCount = 0;
   for (const tc of toolCalls) {
     if (tc.name !== "modifyCartItemAddOns") {
       validatedModifyCalls.push(tc);
@@ -448,23 +579,53 @@ export function applyPart1PostProcessing(params: {
       (tc.args.menuItemId
         ? [...request.cartSnapshot].reverse().find((c) => c.menuItemId === tc.args.menuItemId)
         : undefined) ??
-      [...request.cartSnapshot].reverse().find((c) => c.addOns.length > 0);
-    if (!line) continue;
+      [...request.cartSnapshot].reverse()[0];
+    if (!line) {
+      droppedInvalidModifyCount += 1;
+      continue;
+    }
     const dbItem = menuContext.items.find((i) => i.id === line.menuItemId);
-    if (!dbItem) continue;
+    if (!dbItem) {
+      droppedInvalidModifyCount += 1;
+      continue;
+    }
+    const compatible = getPricedCompatibleAddOns(dbItem, line.variantName);
     const safeOps: MascotAddOnOperation[] = [];
     for (const op of tc.args.operations) {
-      const resolved = resolveVariantAddOnPrice(dbItem, line.variantName, op.addOnId);
+      let resolved = resolveVariantAddOnPrice(dbItem, line.variantName, op.addOnId);
+      // Fallback: heal slightly wrong addOnId emitted by Gemini using spoken/passed name
+      if (!resolved && (op.name || transcript)) {
+        const hit =
+          (op.name
+            ? compatible.find((c) => c.name.toLowerCase() === op.name!.toLowerCase())
+            : undefined) ??
+          compatible.find((c) => matchesSpokenAddOn(transcript.toLowerCase(), c.name));
+        if (hit) {
+          resolved = {
+            id: hit.addOnId,
+            name: hit.name,
+            addonGroup: hit.addonGroup,
+            unitPrice: hit.unitPrice,
+          };
+        }
+      }
       if (!resolved) continue;
+      const qtyMult = Math.max(
+        1,
+        Math.min(5, op.quantity ?? (op.action === "add" ? detectAddOnMultiplier(transcript) : 1))
+      );
       safeOps.push({
         action: op.action,
-        addOnId: op.addOnId,
+        addOnId: resolved.id,
         name: resolved.name,
         price: resolved.unitPrice,
-        ...(op.quantity !== undefined ? { quantity: op.quantity } : {}),
+        quantity: op.action === "set_quantity" ? Math.max(0, Math.min(5, op.quantity ?? 0)) : qtyMult,
       });
     }
-    if (safeOps.length === 0) continue;
+    if (safeOps.length === 0) {
+      droppedInvalidModifyCount += 1;
+      continue;
+    }
     validatedModifyCalls.push({
       name: "modifyCartItemAddOns",
       args: {
@@ -475,6 +636,61 @@ export function applyPart1PostProcessing(params: {
     });
   }
   toolCalls = validatedModifyCalls;
+
+  // Auto-heal / Honest Reply when modifyCartItemAddOns was dropped by validation
+  if (
+    droppedInvalidModifyCount > 0 &&
+    !toolCalls.some((t) => t.name === "modifyCartItemAddOns") &&
+    request.cartSnapshot.length > 0
+  ) {
+    const targetLine = [...request.cartSnapshot].reverse()[0]!;
+    const targetDbItem = menuContext.items.find((i) => i.id === targetLine.menuItemId);
+    const compatible = targetDbItem
+      ? getPricedCompatibleAddOns(targetDbItem, targetLine.variantName)
+      : [];
+    const lastBotMsg =
+      [...request.history].reverse().find((h) => h.role === "assistant")?.text ?? "";
+    const qty = detectAddOnMultiplier(transcript);
+    const matched = compatible.filter(
+      (c) =>
+        matchesSpokenAddOn(lower, c.name) ||
+        (/^(?:हाँ|हां|जी|डलवा\s*दो|डाल\s*दो|कर\s*दो|add|yes|ok)/i.test(transcript.trim()) &&
+          matchesSpokenAddOn(lastBotMsg.toLowerCase(), c.name))
+    );
+    if (matched.length > 0 && targetDbItem) {
+      const healedOps: MascotAddOnOperation[] = matched.map((m) => ({
+        action: "add",
+        addOnId: m.addOnId,
+        name: m.name,
+        price: m.unitPrice,
+        quantity: qty,
+      }));
+      toolCalls.push({
+        name: "modifyCartItemAddOns",
+        args: {
+          cartItemId: targetLine.cartItemId,
+          menuItemId: targetLine.menuItemId,
+          operations: healedOps,
+        },
+      });
+      const label = healedOps
+        .map((o) => `${o.quantity && o.quantity > 1 ? `${o.quantity}× ` : ""}${o.name}`)
+        .join(" और ");
+      const reply = `जी, ${targetLine.name} में ${label} जोड़ दिए हैं!`;
+      response = { ...response, replyTextHindi: reply, displayText: reply, mood: "happy_cart" };
+      rulesApplied.push("p3_auto_healed_modify_addons");
+    } else if (/(?:टॉपिंग्स?\s+अपडेट|अपडेट\s+कर\s+दी|जोड़\s+दी\s+है|डाल\s+दी\s+है)/i.test(response.replyTextHindi)) {
+      const honestReply =
+        "माफ़ कीजिए, वो टॉपिंग अभी अपडेट नहीं हो पाई — कृपया उपलब्ध टॉपिंग का नाम दोबारा बताएं या स्क्रीन से चुनें।";
+      response = {
+        ...response,
+        replyTextHindi: honestReply,
+        displayText: honestReply,
+        mood: "confused",
+      };
+      rulesApplied.push("p3_blocked_fake_topping_update_lie");
+    }
+  }
 
   // Apply spoken multiplier ("double extra cheese") to addToCart addOns if LLM passed qty: 1
   const spokenMult = detectAddOnMultiplier(transcript);
@@ -513,6 +729,123 @@ export function applyPart1PostProcessing(params: {
   );
 
   const hasActiveQueue = queue.some((q) => q.status !== "completed");
+  const correctedTranscript = stripNegatedCorrections(transcript);
+  const correctedLower = correctedTranscript.toLowerCase();
+
+  // 1b. Direct add-on edit on an EXISTING cart item (e.g. "अनियन पिज़्ज़ा में एक्स्ट्रा चीज़ ऐड कर दो",
+  //     "पांच चीज़ स्लाइस डलवा दो", "एक्स्ट्रा स्लाइस नहीं एक्स्ट्रा चीज़ ऐड कर दो")
+  //     HARD CART-ONLY GUARD:
+  //       • Always resolve target strictly inside `request.cartSnapshot` (NEVER suggest an item NOT in cart!).
+  //       • If the target cart item has NO add-ons (like Onion Blend Pizza in DB), say so honestly
+  //         instead of hallucinating "क्या मैं इसे 4 Cheese Extravaganza Pizza में ऐड कर दूँ?"!
+  if (
+    !hasActiveQueue &&
+    request.cartSnapshot.length > 0 &&
+    !toolCalls.some((t) => t.name === "modifyCartItemAddOns")
+  ) {
+    const lastBotMsg =
+      [...request.history].reverse().find((h) => h.role === "assistant")?.text ?? "";
+    const isConfirmingSuggestedAddOn =
+      /^\s*(?:हाँ|हां|हांजी|जी\s*हाँ|जी|डलवा\s*दो|डाल\s*दो|लगवा\s*दो|कर\s*दो|yes|ok|add\s*it|dalwa\s*do|daal\s*do)[.!।?\s]*$/i.test(
+        transcript.trim()
+      ) &&
+      /(?:टॉपिंग|चीज़|cheese|slice|स्लाइस|एक्स्ट्रा|dip|डिप|पसंद\s*करते|डलवा\s*दूँ|डाल\s*दूँ)/i.test(
+        lastBotMsg
+      );
+    const hasExplicitQtyAddOnPhrase =
+      /(?:चीज़\s*स्लाइस|चीज\s*स्लाइस|cheese\s*slice|एक्स्ट्रा\s*चीज़|एक्स्ट्रा\s*चीज|extra\s*cheese|cheesy\s*dip|चीज़ी\s*डिप|ऑलिव|olive|जलापेनो|jalapeno|मशरूम|mushroom|पनीर|paneer)/i.test(
+        correctedTranscript
+      ) &&
+      /(?:डलवा|डाल|जोड़|लगा|ऐड|add|daal|dalwa|jod)/i.test(correctedTranscript) &&
+      !/(?:हटा|निकाल|remove|delete)/i.test(correctedTranscript);
+    const refersToCartItem =
+      /(?:कार्ट|उसमें|इसमें|वाले\s+में|जो\s+मैंने\s+(?:ऐड|डाल|ऑर्डर)|added|in\s+my\s+cart|in\s+it)/i.test(
+        transcript
+      );
+    const replyProposesForeignItem =
+      toolCalls.some(
+        (t) =>
+          (t.name === "addToCart" || t.name === "openItemOptions") &&
+          !request.cartSnapshot.some((c) => c.menuItemId === t.args.menuItemId)
+      ) ||
+      /(?:क्या\s+मैं\s+इसे|इसे\s+.{3,45}\s+में\s+(?:ऐड|डाल|जोड़))/.test(response.replyTextHindi);
+
+    if (
+      isConfirmingSuggestedAddOn ||
+      (hasExplicitQtyAddOnPhrase &&
+        (!toolCalls.some((t) => t.name === "addToCart") || refersToCartItem || replyProposesForeignItem))
+    ) {
+      const targetLine = resolveTargetCartLine(correctedTranscript, request.cartSnapshot)!;
+      const targetDbItem = menuContext.items.find((i) => i.id === targetLine.menuItemId);
+      if (targetDbItem) {
+        const compatible = getPricedCompatibleAddOns(targetDbItem, targetLine.variantName);
+        const searchSrc = hasExplicitQtyAddOnPhrase ? correctedLower : lastBotMsg.toLowerCase();
+        const matched = compatible.filter((c) => matchesSpokenAddOn(searchSrc, c.name));
+        if (matched.length > 0) {
+          const qty = detectAddOnMultiplier(hasExplicitQtyAddOnPhrase ? correctedTranscript : lastBotMsg);
+          const ops: MascotAddOnOperation[] = matched.map((m) => ({
+            action: "add",
+            addOnId: m.addOnId,
+            name: m.name,
+            price: m.unitPrice,
+            quantity: qty,
+          }));
+          // Strip any foreign item hallucination emitted for an item NOT in cart
+          if (replyProposesForeignItem) {
+            toolCalls = toolCalls.filter((t) => t.name !== "addToCart" && t.name !== "openItemOptions");
+          }
+          toolCalls.push({
+            name: "modifyCartItemAddOns",
+            args: {
+              cartItemId: targetLine.cartItemId,
+              menuItemId: targetLine.menuItemId,
+              operations: ops,
+            },
+          });
+          const label = ops
+            .map((o) => `${o.quantity && o.quantity > 1 ? `${o.quantity}× ` : ""}${o.name}`)
+            .join(" और ");
+          const reply = `जी, ${targetLine.name} में ${label} जोड़ दिए हैं!`;
+          response = {
+            ...response,
+            replyTextHindi: reply,
+            displayText: reply,
+            mood: "happy_cart",
+          };
+          rulesApplied.push("p3_direct_or_confirmed_addon_added");
+        } else if (refersToCartItem || replyProposesForeignItem) {
+          // NEVER hallucinate adding to some other pizza not in cart!
+          toolCalls = toolCalls.filter((t) => {
+            if (t.name === "addToCart" || t.name === "openItemOptions") {
+              return request.cartSnapshot.some((c) => c.menuItemId === t.args.menuItemId);
+            }
+            return true;
+          });
+          const requestedLabel = /एक्स्ट्रा\s*चीज़|एक्स्ट्रा\s*चीज|extra\s*cheese/i.test(correctedTranscript)
+            ? "Extra Cheese"
+            : /चीज़\s*स्लाइस|चीज\s*स्लाइस|cheese\s*slice/i.test(correctedTranscript)
+              ? "Cheese Slice"
+              : /चीज़ी\s*डिप|cheesy\s*dip/i.test(correctedTranscript)
+                ? "Cheesy Dip"
+                : "ये add-on";
+          const honestReply =
+            compatible.length === 0
+              ? `जी, आपकी कार्ट के ${targetLine.name} में कोई extra add-on या topping उपलब्ध नहीं है। क्या इसे ऐसे ही रखें या कोई और आइटम जोड़ें?`
+              : `जी, ${targetLine.name} में ${requestedLabel} उपलब्ध नहीं है — इसमें ${compatible
+                  .slice(0, 3)
+                  .map((c) => c.name)
+                  .join(", ")} उपलब्ध हैं।`;
+          response = {
+            ...response,
+            replyTextHindi: honestReply,
+            displayText: honestReply,
+            mood: "speaking",
+          };
+          rulesApplied.push("p3_blocked_foreign_cart_addon_suggestion");
+        }
+      }
+    }
+  }
 
   // 2a. Multi-card per-item assignment ("Maharaja large aur Italian medium aur 4 cheese medium bina topping")
   if (hasActiveQueue) {
@@ -762,7 +1095,11 @@ export function applyPart1PostProcessing(params: {
         }
       }
     }
-  } else if (openCalls.length >= 1) {
+  } else if (toolCalls.some((t) => t.name === "openItemOptions")) {
+    const freshOpenCalls = toolCalls.filter(
+      (t): t is Extract<MascotToolCall, { name: "openItemOptions" }> =>
+        t.name === "openItemOptions"
+    );
     // Route ALL voice-ordered customizable items (even 1!) into the non-blocking multi-card dock —
     // NEVER emit legacy `openItemOptions` modal popup!
     const prefillVarKey = detectSpokenVariantFromText(transcript, [
@@ -773,7 +1110,7 @@ export function applyPart1PostProcessing(params: {
 
     const newCards: CustomizationQueueItem[] = [];
     const directAddCalls: MascotToolCall[] = [];
-    for (const oc of openCalls) {
+    for (const oc of freshOpenCalls) {
       const dbItem = menuContext.items.find((i) => i.id === oc.args.menuItemId);
       if (!dbItem) continue;
       // Pre-fill spoken size (e.g. "large") if available on this item

@@ -3,7 +3,9 @@ import { getISTDateTime, isScheduleActive } from "@/lib/utils/timeHelper";
 import { isAdditionalUpsellAddOn } from "./pricing";
 import synonyms from "./synonyms.json";
 
-export const MENU_CONTEXT_TTL_MS = 5 * 60_000;
+export const MENU_FRESH_TTL_MS = 60_000; // <= 60s served instantaneously from RAM (0ms)
+export const MENU_STALE_TTL_MS = 5 * 60_000; // 60s-300s served instantaneously + background refresh
+export const MENU_CONTEXT_TTL_MS = MENU_STALE_TTL_MS;
 
 /**
  * Exact alias mapping matching components/menu/ItemCustomizationModal.tsx
@@ -216,7 +218,9 @@ interface DiscountRuleLike {
 
 interface CacheState {
   data: LiveMenuContext;
-  expiresAtMs: number;
+  cachedAtMs: number;
+  freshUntilMs: number;
+  staleUntilMs: number;
 }
 
 let cacheState: CacheState | null = null;
@@ -674,7 +678,7 @@ async function fetchLiveMenuFromDB(): Promise<LiveMenuContext> {
     .map((c) => ({ ...c, name: c.name.trim() }));
   const now = new Date();
   const cachedAt = now.toISOString();
-  const expiresAt = new Date(now.getTime() + MENU_CONTEXT_TTL_MS).toISOString();
+  const expiresAt = new Date(now.getTime() + MENU_FRESH_TTL_MS).toISOString();
 
   const ctx: LiveMenuContext = {
     categories: populatedCategories,
@@ -754,9 +758,34 @@ export function findSimilarAvailableItems(
   return scored.slice(0, count).map((s) => s.item);
 }
 
+function triggerBackgroundMenuRefresh(): void {
+  if (inFlightPromise || !cacheState) return;
+  const staleFallback = cacheState.data;
+  inFlightPromise = fetchLiveMenuFromDB()
+    .then((data) => {
+      const finishedAt = Date.now();
+      cacheState = {
+        data,
+        cachedAtMs: finishedAt,
+        freshUntilMs: finishedAt + MENU_FRESH_TTL_MS,
+        staleUntilMs: finishedAt + MENU_STALE_TTL_MS,
+      };
+      return { ...data, cacheHit: false };
+    })
+    .catch(() => {
+      // Keep serving previous stale snapshot on transient background refresh failures
+      return cacheState ? cacheState.data : staleFallback;
+    })
+    .finally(() => {
+      inFlightPromise = null;
+    });
+}
+
 /**
- * Loads the live PostgreSQL menu context with a 60-second in-memory TTL cache
- * and in-flight request deduplication (stampede protection).
+ * Loads the live PostgreSQL menu context with Stale-While-Revalidate (SWR):
+ * - <= 60s: instant fresh RAM hit (0ms)
+ * - 60s..300s: instant stale RAM hit (0ms) + non-blocking background DB refresh
+ * - empty or > 300s: blocking DB fetch with single-flight stampede protection
  */
 export async function getLiveMenuContext(
   forceRefresh = false
@@ -764,14 +793,20 @@ export async function getLiveMenuContext(
   const now = Date.now();
   const currentIst = getISTDateTime();
 
-  if (
-    !forceRefresh &&
-    cacheState &&
-    cacheState.expiresAtMs > now &&
+  const sameIstHour =
+    cacheState !== null &&
     cacheState.data.istTimestamp.dateStr === currentIst.dateStr &&
-    cacheState.data.istTimestamp.hour === currentIst.hour
-  ) {
-    return { ...cacheState.data, cacheHit: true };
+    cacheState.data.istTimestamp.hour === currentIst.hour;
+
+  if (!forceRefresh && cacheState && sameIstHour) {
+    if (now < cacheState.freshUntilMs) {
+      return { ...cacheState.data, cacheHit: true };
+    }
+    if (now < cacheState.staleUntilMs) {
+      // Serve immediately in 0ms while refreshing silently in background!
+      triggerBackgroundMenuRefresh();
+      return { ...cacheState.data, cacheHit: true };
+    }
   }
 
   if (!forceRefresh && inFlightPromise) {
@@ -780,9 +815,12 @@ export async function getLiveMenuContext(
 
   inFlightPromise = fetchLiveMenuFromDB()
     .then((data) => {
+      const finishedAt = Date.now();
       cacheState = {
         data,
-        expiresAtMs: Date.now() + MENU_CONTEXT_TTL_MS,
+        cachedAtMs: finishedAt,
+        freshUntilMs: finishedAt + MENU_FRESH_TTL_MS,
+        staleUntilMs: finishedAt + MENU_STALE_TTL_MS,
       };
       return { ...data, cacheHit: false };
     })
@@ -935,6 +973,11 @@ export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
           .join(" | ")}`
       : "";
 
+  const addOnIdToReadableName = new Map<string, string>();
+  for (const [id] of aliases.addOnIdToAlias.entries()) {
+    addOnIdToReadableName.set(id, aliases.addOnIdToName.get(id) ?? id);
+  }
+
   const groupSigToKey = new Map<string, string>();
   const groupDefs: string[] = [];
   let groupSeq = 1;
@@ -953,39 +996,61 @@ export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
     if (!key) {
       key = `G${groupSeq++}`;
       groupSigToKey.set(sig, key);
-      groupDefs.push(`${key}: ${sig}`);
+      const readableList = item.addOns
+        .slice(0, 12)
+        .map(
+          (a) =>
+            `${aliases.addOnIdToAlias.get(a.id) ?? a.id} ${a.name}${
+              a.variantName ? ` (${a.variantName})` : ""
+            } ₹${a.price}`
+        )
+        .join(", ");
+      const overflow = item.addOns.length > 12 ? ` (+${item.addOns.length - 12} more)` : "";
+      groupDefs.push(`Add-on Group ${key}: ${readableList}${overflow}`);
     }
     return key;
   };
 
-  const itemLines = menuContext.items.map((item) => {
-    const catAlias = aliases.catSlugToAlias.get(item.categorySlug) ?? item.categorySlug;
-    const itemAlias = aliases.itemIdToAlias.get(item.id) ?? item.id;
-    const tag = `${item.isVeg ? "V" : "NV"}${item.isBestSeller ? ",B" : ""}`;
-    const disc = item.discount
-      ? ` (orig ₹${item.originalDisplayPrice},${
-          item.discount.type === "percentage"
-            ? `${item.discount.value}%OFF`
-            : `₹${item.discount.value}OFF`
-        })`
-      : "";
+  // Group items cleanly under readable CATEGORY headers while preserving static-prefix caching
+  const itemsByCatSlug = new Map<string, MenuContextItem[]>();
+  for (const item of menuContext.items) {
+    const arr = itemsByCatSlug.get(item.categorySlug) ?? [];
+    arr.push(item);
+    itemsByCatSlug.set(item.categorySlug, arr);
+  }
 
-    if (!item.requiresCustomization && item.variants.length === 0) {
-      return `[${catAlias}] ${itemAlias} ${item.name}|${tag}|₹${item.displayPrice}${disc} [NO_OPTIONS]`;
-    }
-
-    const vPart =
-      item.variants.length > 0
-        ? `|sz:${item.variants
-            .map((v) => `${v.name}=${aliases.variantIdToAlias.get(v.id) ?? v.id}:₹${v.price}`)
-            .join(",")}`
-        : `|₹${item.displayPrice}`;
-    const gKey = getAddOnGroupKey(item);
-    const aPart = gKey ? `|ao:${gKey}` : "";
-    const optFlag = !item.requiresCustomization ? " [NO_OPTIONS]" : "";
-
-    return `[${catAlias}] ${itemAlias} ${item.name}|${tag}${disc}${vPart}${aPart}${optFlag}`;
-  });
+  const catSections: string[] = [];
+  for (const cat of menuContext.categories) {
+    const catItems = itemsByCatSlug.get(cat.slug);
+    if (!catItems || catItems.length === 0) continue;
+    const catAlias = aliases.catSlugToAlias.get(cat.slug) ?? cat.slug;
+    const lines = catItems.map((item) => {
+      const itemAlias = aliases.itemIdToAlias.get(item.id) ?? item.id;
+      const tag = `${item.isVeg ? "Veg" : "Non-Veg"}${item.isBestSeller ? ", BestSeller" : ""}`;
+      const disc = item.discount
+        ? ` (was ₹${item.originalDisplayPrice}, ${
+            item.discount.type === "percentage"
+              ? `${item.discount.value}% OFF`
+              : `₹${item.discount.value} OFF`
+          })`
+        : "";
+      if (!item.requiresCustomization && item.variants.length === 0) {
+        return `- [${itemAlias}] ${item.name} | ${tag} | Price: ₹${item.displayPrice}${disc} [NO_OPTIONS]`;
+      }
+      const vPart =
+        item.variants.length > 0
+          ? ` | Sizes: ${item.variants
+              .map((v) => `${v.name} [${aliases.variantIdToAlias.get(v.id) ?? v.id}] ₹${v.price}`)
+              .join(", ")}`
+          : ` | Price: ₹${item.displayPrice}`;
+      const gKey = getAddOnGroupKey(item);
+      const aPart = gKey ? ` | Add-ons: Group ${gKey}` : "";
+      const optFlag = !item.requiresCustomization ? " [NO_OPTIONS]" : "";
+      return `- [${itemAlias}] ${item.name} | ${tag}${disc}${vPart}${aPart}${optFlag}`;
+    });
+    catSections.push(`=== CATEGORY [${catAlias}]: ${cat.name} ===\n${lines.join("\n")}`);
+  }
+  const itemLines = catSections;
 
   const groupSection =
     groupDefs.length > 0 ? `\nADDON_GROUPS:\n${groupDefs.join("\n")}` : "";
@@ -1004,8 +1069,9 @@ export function formatMenuForPrompt(menuContext: LiveMenuContext): string {
           .join(", ")}`
       : "";
 
-  return `IST: ${menuContext.istTimestamp.dateStr} ${menuContext.istTimestamp.timeStr} (${menuContext.istTimestamp.greeting})
-ID_FORMAT: Use exact short IDs (c1, i1, v1, a1) from below in tool calls; server maps them to DB IDs automatically.
+  // Volatile IST date/time MUST stay OUT of the static menu prefix so Gemini's
+  // implicit prefix cache hits identically across minutes!
+  return `ID_FORMAT: Use exact short IDs (c1, i1, v1, a1) from below in tool calls; server maps them to DB IDs automatically.
 CATS: ${catLine}${addOnDictLine}${groupSection}
 ITEMS:
 ${itemLines.join("\n")}${offCatLine}${unavailLine}`;

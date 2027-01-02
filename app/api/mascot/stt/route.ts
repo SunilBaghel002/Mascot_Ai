@@ -190,17 +190,22 @@ export async function POST(request: NextRequest) {
       latencyMs: { sttMs: result.latencyMs, totalMs: Date.now() - startedAt },
     });
 
-    return NextResponse.json(
-      {
-        transcript: result.transcript,
-        languageCode: result.languageCode,
-        ...(result.confidence !== undefined
-          ? { confidence: result.confidence }
-          : {}),
-        latencyMs: result.latencyMs,
-      },
-      { status: 200 }
-    );
+      return NextResponse.json(
+        {
+          transcript: result.transcript,
+          languageCode: result.languageCode,
+          ...(result.confidence !== undefined
+            ? { confidence: result.confidence }
+            : {}),
+          latencyMs: result.latencyMs,
+        },
+        {
+          status: 200,
+          headers: {
+            "Server-Timing": `stt;dur=${result.latencyMs.toFixed(1)}, total;dur=${(Date.now() - startedAt).toFixed(1)}`,
+          },
+        }
+      );
   } catch (error) {
     if (error instanceof SarvamSttError) {
       const latencyMs = Date.now() - startedAt;

@@ -2,6 +2,7 @@
 
 import { useCartStore, type CartItem } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
+import { sanitizeCustomerName } from "@/lib/mascot/normalizer";
 import type { DeliveryFeeResult } from "@/lib/delivery";
 import type {
   MascotCartItemSnapshot,
@@ -306,23 +307,34 @@ export async function executeMascotToolCalls(
         let slug = tc.args.categorySlug?.trim() || "";
         let catName = tc.args.categoryName?.trim() || "";
         const qTrim = tc.args.searchQuery?.trim() || "";
-        // Safety net: collapse generic empty/small "pizzas-*" slugs to broad "pizza"
-        // so ALL pizza sections (Mania, Classic, Pan, Premium, Combos) always render together!
-        if (/^(?:pizza-cat_pizz|pizzas?-[a-z0-9-]+|pizzas?)$/i.test(slug) && (!qTrim || /^pizzas?$/i.test(qTrim))) {
+        // Safety net: collapse generic slugs to broad family tokens so ALL sections render together
+        // (and NEVER leave generic category words inside ?q= which filters out real items!)
+        const isGenericSearchWord =
+          /^(?:all\s+)?(?:pizzas?|burgers?|drinks?|beverages?|cold\s*drinks?|shakes?|thick\s*shakes?|milkshakes?|ice[\s-]*creams?|mocktails?|coolers?|momos?|pastas?|sandwich(?:es)?|fries|french\s*fries|desserts?|sides?)$/i.test(
+            qTrim
+          );
+        if (/^(?:pizza-cat_pizz|pizzas?-[a-z0-9-]+|pizzas?)$/i.test(slug) && (!qTrim || isGenericSearchWord)) {
           slug = "pizza";
           catName = "All Pizzas";
-        } else if (/^(?:burgers?-cat|burgers?)$/i.test(slug) && (!qTrim || /^burgers?$/i.test(qTrim))) {
+        } else if (/^(?:burgers?-cat|burgers?)$/i.test(slug) && (!qTrim || isGenericSearchWord)) {
           slug = "burger";
           catName = "All Burgers";
+        } else if (/^(?:shakes?|milkshakes?|cold[\s-]*coffee)$/i.test(slug) && (!qTrim || isGenericSearchWord)) {
+          slug = "shake";
+          catName = "Shakes & Cold Coffee";
+        } else if (/^(?:drinks?|beverages?|cold[\s-]*drinks?|mocktails?)$/i.test(slug) && (!qTrim || isGenericSearchWord)) {
+          slug = "drink";
+          catName = "Drinks & Beverages";
+        } else if (/^(?:ice[\s-]*creams?|sundae)$/i.test(slug) && (!qTrim || isGenericSearchWord)) {
+          slug = "ice-cream";
+          catName = "Ice Cream";
         }
         if (slug) params.set("category", slug);
         else if (catName) params.set("category", catName);
         if (slug && catName) {
           params.set("categoryName", catName);
         }
-        if (qTrim && !/^pizzas?$/i.test(qTrim) && !/^burgers?$/i.test(qTrim)) {
-          params.set("q", qTrim);
-        } else if (qTrim && slug !== "pizza" && slug !== "burger") {
+        if (qTrim && !isGenericSearchWord) {
           params.set("q", qTrim);
         }
         if (typeof tc.args.isVeg === "boolean") {
@@ -500,6 +512,7 @@ export async function executeMascotToolCalls(
       case "clearCart": {
         cartStore.clearCart();
         mascot.setCustomizationQueue([]);
+        mascot.setCategoryPickers([]);
         mascot.setWorkingMemory(null);
         mascot.setCheckoutFlow(null);
         mascot.setHasSeenSummary(false);
@@ -513,7 +526,18 @@ export async function executeMascotToolCalls(
         break;
       }
 
+      case "openCart": {
+        mascot.openCartView();
+        break;
+      }
+
+      case "closeCart": {
+        mascot.closeCartView();
+        break;
+      }
+
       case "showOrderSummary": {
+        mascot.closeCartView();
         mascot.setShowSummaryCard(true);
         mascot.setHasSeenSummary(true);
         mascot.setDryRunOrderNumber(null);
@@ -522,7 +546,8 @@ export async function executeMascotToolCalls(
       }
 
       case "setCustomerInfo": {
-        if (tc.args.name) mascot.setCustomerName(tc.args.name, true);
+        const cleanName = tc.args.name ? sanitizeCustomerName(tc.args.name) : null;
+        if (cleanName) mascot.setCustomerName(cleanName, true);
         if (tc.args.phone && INDIAN_MOBILE_REGEX.test(tc.args.phone)) {
           mascot.setCustomerPhone(tc.args.phone);
         }

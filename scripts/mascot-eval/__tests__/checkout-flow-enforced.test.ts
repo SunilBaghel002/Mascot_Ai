@@ -64,30 +64,13 @@ function main() {
       hasDeliveryGps: true,
     },
   })!;
-  assert.equal(d3.state, "COLLECT_CUSTOMER_INFO");
-  assert.equal(d3.toolCalls.some((t) => t.name === "showOrderSummary"), false, "MUST NOT show summary before payment!");
-  assert.deepEqual(d3.quickChips.map((c) => c.label), ["Cash on Delivery", "UPI on Delivery"]);
-  flow = d3.checkoutFlow;
-
-  // User picks UPI on Delivery -> NOW emits FINAL_SUMMARY!
-  const d4 = evaluateDeterministicCheckout({
-    transcript: "UPI on Delivery",
-    checkoutFlow: flow,
-    cartSnapshot: sampleCart,
-    customizationQueue: [],
-    customerContext: {
-      name: "Rahul",
-      phone: "9876543210",
-      deliveryAddress: "Sector 15, Faridabad",
-      hasDeliveryGps: true,
-    },
-  })!;
-  assert.equal(d4.state, "FINAL_SUMMARY");
-  assert.equal(d4.checkoutFlow.paymentMethod, "UPI_ON_DELIVERY");
-  assert.equal(d4.needsConfirmation, true);
-  assert.equal(d4.toolCalls.some((t) => t.name === "showOrderSummary"), true);
+  assert.equal(d3.state, "FINAL_SUMMARY");
+  assert.equal(d3.checkoutFlow.paymentMethodConfirmed, true);
+  assert.ok(d3.replyTextHindi.includes("ऑनलाइन पेमेंट चालू नहीं है") && d3.replyTextHindi.includes("डिलीवरी पर पेमेंट"));
+  assert.equal(d3.needsConfirmation, true);
+  assert.equal(d3.toolCalls.some((t) => t.name === "showOrderSummary"), true);
   assert.equal(isNaturalOrderConfirmation("haan confirm kar do"), true);
-  console.log("  ✅ DELIVERY branch PASS — Order Type -> GPS -> Name/Phone -> COD/UPI -> FINAL_SUMMARY");
+  console.log("  ✅ DELIVERY branch PASS — Order Type -> GPS -> Name/Phone -> FINAL_SUMMARY (pay on delivery note)");
 
   // ── 2. DINE_IN BRANCH (no COD/UPI question!) ──
   let diFlow = createInitialCheckoutFlow();
@@ -140,19 +123,11 @@ function main() {
     customizationQueue: [],
     customerContext: { name: "Priya", phone: "9876543210", hasDeliveryGps: false },
   })!;
-  assert.equal(pk2.state, "COLLECT_CUSTOMER_INFO");
-  assert.deepEqual(pk2.quickChips.map((c) => c.label), ["Counter Par Pickup Ke Time", "Abhi Number/UPI Par"]);
-  assert.equal(pk2.toolCalls.some((t) => t.name === "showOrderSummary"), false);
-  const pk3 = evaluateDeterministicCheckout({
-    transcript: "Counter par",
-    checkoutFlow: pk2.checkoutFlow,
-    cartSnapshot: sampleCart,
-    customizationQueue: [],
-    customerContext: { name: "Priya", phone: "9876543210", hasDeliveryGps: false },
-  })!;
-  assert.equal(pk3.state, "FINAL_SUMMARY");
-  assert.equal(pk3.checkoutFlow.paymentMethod, "PICKUP_PAY_AT_COUNTER");
-  console.log("  ✅ PICKUP branch PASS — Order Type -> Phone -> Counter/Advance UPI -> FINAL_SUMMARY");
+  assert.equal(pk2.state, "FINAL_SUMMARY");
+  assert.equal(pk2.checkoutFlow.paymentMethod, "PICKUP_PAY_AT_COUNTER");
+  assert.equal(pk2.checkoutFlow.paymentMethodConfirmed, true);
+  assert.ok(pk2.replyTextHindi.includes("पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा"));
+  console.log("  ✅ PICKUP branch PASS — Order Type -> Name/Phone -> FINAL_SUMMARY (counter payment note)");
 
   // ── 4. HARD SERVER GATE (blocks Gemini hallucinating showOrderSummary before confirmation!) ──
   const blocked = enforceHardCheckoutGate({

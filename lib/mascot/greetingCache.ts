@@ -108,21 +108,53 @@ export function buildISTGreetingReply(
   };
 }
 
-export const MAX_TTS_CACHE_ENTRIES = 64;
+export const MAX_TTS_CACHE_ENTRIES = 200;
 
 /**
- * Static deterministic replies eligible for zero-cost TTS caching alongside the 6 IST greetings.
+ * Static deterministic replies eligible for zero-cost LRU TTS caching alongside the 6 IST greetings.
+ * Every phrase matches verbatim runtime strings from chat/route.ts, clearAndCheckout.ts, and checkoutFlow.ts.
  */
 export const STATIC_FAST_PATH_TTS_PHRASES = [
+  // Payment honesty & cafe noise
   "अभी वेबसाइट पर ऑनलाइन पेमेंट नहीं है — आप काउंटर पर (या डिलीवरी पर) Cash या UPI से पे कर सकते हैं।",
   "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।",
+  // Cart view / close / clear
+  "अभी आपका कार्ट खाली है। बताइए, क्या ऑर्डर करना चाहेंगे?",
+  "आपका कार्ट स्क्रीन पर दिखा दिया है। कुछ बदलना है या चेकआउट करें?",
+  "ठीक है, कार्ट बंद कर दिया। कुछ और चाहिए?",
+  "जी, कार्ट खाली कर दी! कुछ और ऑर्डर करना हो तो बताइए।",
+  // Category browsing
   "जी, ये रहे हमारे पिज़्ज़ा! कौन सा चुनना चाहेंगे?",
   "जी, ये रहे हमारे बर्गर! कौन सा लेना चाहेंगे?",
   "जी, ये रहे हमारे ठंडे ड्रिंक्स! कौन सा जोड़ें?",
+  // Checkout deterministic flow
+  "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?",
+  "डिलीवरी के लिए GPS लोकेशन और पता बता दीजिए।",
+  "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?",
+  "ठीक है, पेमेंट काउंटर पर कर दीजिएगा। आपका नाम बता दीजिए?",
+  "ठीक है, पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा। आपका नाम और 10 अंकों का नंबर बता दीजिए।",
+  // Legacy / short fallback checkout lines
   "जी, Dine-In सेट है! क्या आपका नाम बता सकते हैं?",
   "जी, Self Pickup सेट है! कृपया बॉक्स में अपना नंबर डालिए।",
   "जी, Home Delivery सेट है! कृपया अपना नंबर और लोकेशन डालिए।",
-  "जी, ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?",
+  "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?",
+  // Routine short customization / transition cues
+  "बढ़िया! टॉपिंग्स स्क्रीन पर हैं — कोई चाहिए या ऐसे ही जोड़ दूँ?",
+  "अलविदा जी! जब भी ऑर्डर करना हो, मुझे टैप कर दीजिए।",
+] as const;
+
+/**
+ * Highest-traffic static phrases pre-warmed first on cold boot alongside current IST slot greetings.
+ */
+export const PRIORITY_WARMUP_TTS_PHRASES = [
+  "आपका कार्ट स्क्रीन पर दिखा दिया है। कुछ बदलना है या चेकआउट करें?",
+  "अभी आपका कार्ट खाली है। बताइए, क्या ऑर्डर करना चाहेंगे?",
+  "जी, कार्ट खाली कर दी! कुछ और ऑर्डर करना हो तो बताइए।",
+  "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?",
+  "अभी ऑनलाइन पेमेंट चालू नहीं है — आप डिलीवरी पर पेमेंट कर दीजिएगा।",
+  "ठीक है, पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा।",
+  "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?",
+  "माफ़ कीजिए, शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।",
 ] as const;
 
 const normalizedGreetingSet = new Set<string>(

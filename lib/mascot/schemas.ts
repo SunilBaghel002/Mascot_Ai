@@ -148,6 +148,12 @@ export const ClearCartArgsSchema = z.object({
 
 export const ShowOrderSummaryArgsSchema = z.record(z.string(), z.never());
 
+export const OpenCartArgsSchema = z.object({
+  highlightLatest: z.boolean().optional(),
+});
+
+export const CloseCartArgsSchema = z.record(z.string(), z.never());
+
 export const SetCustomerInfoArgsSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   phone: z.string().regex(INDIAN_MOBILE_REGEX, "Invalid 10-digit Indian mobile number").optional(),
@@ -344,6 +350,8 @@ export const MascotToolCallSchema = z.discriminatedUnion("name", [
   z.object({ name: z.literal("removeFromCart"), args: RemoveFromCartArgsSchema }),
   z.object({ name: z.literal("setOrderType"), args: SetOrderTypeArgsSchema }),
   z.object({ name: z.literal("clearCart"), args: ClearCartArgsSchema }),
+  z.object({ name: z.literal("openCart"), args: OpenCartArgsSchema }),
+  z.object({ name: z.literal("closeCart"), args: CloseCartArgsSchema }),
   z.object({ name: z.literal("showOrderSummary"), args: ShowOrderSummaryArgsSchema }),
   z.object({ name: z.literal("setCustomerInfo"), args: SetCustomerInfoArgsSchema }),
   z.object({ name: z.literal("requestDeliveryLocation"), args: RequestDeliveryLocationArgsSchema }),
@@ -364,6 +372,28 @@ export const MascotChatRequestSchema = z.object({
   history: z.array(MascotHistoryTurnSchema).max(12),
   cartSnapshot: z.array(MascotCartItemSnapshotSchema),
   customizationQueue: z.array(CustomizationQueueItemSchema).max(12).optional(),
+  categoryPickers: z
+    .array(
+      z.object({
+        pickerId: z.string().min(1).max(80),
+        categorySlug: z.string().min(1).max(60),
+        title: z.string().min(1).max(80),
+        quantity: z.number().int().min(1).max(20),
+        options: z
+          .array(
+            z.object({
+              menuItemId: z.string().min(1).max(100),
+              name: z.string().min(1).max(160),
+              startingPrice: z.number().finite().min(0),
+              isVeg: z.boolean(),
+              requiresCustomization: z.boolean(),
+            })
+          )
+          .max(12),
+      })
+    )
+    .max(6)
+    .optional(),
   workingMemory: SessionWorkingMemorySchema.optional(),
   checkoutFlow: CheckoutFlowStateSchema.optional(),
   confirmationToken: z.string().max(160).optional(),
@@ -374,6 +404,12 @@ export const MascotChatRequestSchema = z.object({
     orderType: MascotOrderTypeSchema.optional(),
     paymentMethod: MascotPaymentMethodSchema.optional(),
     hasDeliveryGps: z.boolean(),
+    coordinates: z
+      .object({
+        lat: z.number().finite(),
+        lng: z.number().finite(),
+      })
+      .optional(),
     deliveryAddress: z.string().max(500).optional(),
     currentPage: z.string().max(200),
     hasSeenSummary: z.boolean(),
@@ -388,6 +424,28 @@ export const MascotChatResponseSchema = z.object({
   quickChips: z.array(MascotQuickChipSchema).max(6),
   needsConfirmation: z.boolean(),
   customizationQueue: z.array(CustomizationQueueItemSchema).max(12).optional(),
+  categoryPickers: z
+    .array(
+      z.object({
+        pickerId: z.string().min(1).max(80),
+        categorySlug: z.string().min(1).max(60),
+        title: z.string().min(1).max(80),
+        quantity: z.number().int().min(1).max(20),
+        options: z
+          .array(
+            z.object({
+              menuItemId: z.string().min(1).max(100),
+              name: z.string().min(1).max(160),
+              startingPrice: z.number().finite().min(0),
+              isVeg: z.boolean(),
+              requiresCustomization: z.boolean(),
+            })
+          )
+          .max(12),
+      })
+    )
+    .max(6)
+    .optional(),
   workingMemory: SessionWorkingMemorySchema.optional(),
   checkoutFlow: CheckoutFlowStateSchema.optional(),
   reconciledCart: ReconciledCartSummarySchema.optional(),

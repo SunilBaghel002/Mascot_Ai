@@ -123,15 +123,119 @@ function normalizeText(raw: string): string {
     .trim();
 }
 
+const COMBO_STOP_TOKENS = new Set([
+  "with",
+  "and",
+  "plus",
+  "combo",
+  "meal",
+  "the",
+  "of",
+  "a",
+  "an",
+  "for",
+  "2",
+  "1",
+  "3",
+  "ek",
+  "do",
+  "teen",
+]);
+
+/**
+ * Combo-First Longest-Phrase Matcher:
+ * Checks ALL active combo/meal menu items (including titles with "with", "+", "combo", "meal")
+ * BEFORE splitting clauses on "with" / "and" / "+".
+ * Returns the exact matching combo item when >= 2 requested food nouns are covered (>= 0.65 overlap)
+ * so phrases like "2 Burger with Coke with Fries" never split or drop Fries!
+ */
+export function matchComboPhraseFirst(
+  transcript: string,
+  liveMenu: LiveMenuContext
+): { item: MenuContextItem; quantity: number; coverage: number; consumedTokens: Set<string> } | null {
+  const clean = normalizeText(transcript);
+  if (!clean) return null;
+
+  const qty = extractClauseQuantity(transcript);
+  const queryFoodTokens = clean
+    .split(" ")
+    .filter((t) => t.length >= 3 && !FILLER_TOKENS.has(t) && !COMBO_STOP_TOKENS.has(t));
+  if (queryFoodTokens.length < 2) return null;
+
+  const queryTokenSet = new Set(queryFoodTokens);
+  // ONLY run combo-first matching when the customer EXPLICITLY speaks "combo", "meal", "with", or "+"!
+  // Never hijack comma/aur lists like "burger, fries aur coke" into a random Pizza/Burger combo!
+  const hasExplicitComboCue = /\b(?:with|combo|meal)\b|\+/i.test(transcript);
+  if (!hasExplicitComboCue) return null;
+
+  let best: {
+    item: MenuContextItem;
+    coverage: number;
+    score: number;
+    matchedCount: number;
+    consumedTokens: Set<string>;
+  } | null = null;
+
+  for (const item of liveMenu.items) {
+    const itemNorm = normalizeText(item.name);
+    const isComboLike =
+      /\b(?:combo|meal|buddy|duo|lovers|solo|with)\b|\+/i.test(item.name) ||
+      item.categorySlug.toLowerCase().includes("combo") ||
+      item.categorySlug.toLowerCase().includes("meal");
+    if (!isComboLike) continue;
+
+    // Never match a combo containing an unrequested "pizza" when the user didn't ask for pizza!
+    if (itemNorm.includes("pizza") && !queryTokenSet.has("pizza")) continue;
+
+    const itemTokens = itemNorm
+      .split(" ")
+      .filter((t) => t.length >= 3 && !COMBO_STOP_TOKENS.has(t));
+    if (itemTokens.length < 2) continue;
+
+    const itemTokenSet = new Set(itemTokens);
+    const matched = new Set<string>();
+    for (const qt of queryTokenSet) {
+      if (itemTokenSet.has(qt) || itemTokens.some((it) => it.startsWith(qt) || qt.startsWith(it))) {
+        matched.add(qt);
+      }
+    }
+    if (matched.size < 2) continue;
+
+    // Require high coverage of the user's spoken food nouns so "Burger + Coke" doesn't hide "Fries"!
+    const queryCoverage = matched.size / queryTokenSet.size;
+    const itemCoverage = matched.size / Math.max(1, itemTokenSet.size);
+    const combinedScore = queryCoverage * 0.7 + itemCoverage * 0.3;
+
+    if (queryCoverage >= 0.65 && (!best || combinedScore > best.score || (combinedScore === best.score && matched.size > best.matchedCount))) {
+      best = {
+        item,
+        coverage: queryCoverage,
+        score: combinedScore,
+        matchedCount: matched.size,
+        consumedTokens: matched,
+      };
+    }
+  }
+
+  if (!best) return null;
+  return {
+    item: best.item,
+    quantity: qty,
+    coverage: best.coverage,
+    consumedTokens: best.consumedTokens,
+  };
+}
+
 /**
  * Splits a voice/text utterance into independent item clauses on commas, conjunctions,
  * and unpunctuated quantity boundaries ("1 plain blend pizza 1 sweet corn pizza").
+ * NEVER splits blindly on "with" so combo phrases stay intact!
  */
 export function splitOrderClauses(transcript: string): string[] {
   const cleaned = transcript.replace(/[।!?]+$/g, "").trim();
   if (!cleaned) return [];
 
-  // First split on explicit separators: comma, semicolon, ampersand, aur/and/plus/saath
+  // First split ONLY on true list boundaries: comma, semicolon, ampersand, aur/and/plus/saath (NOT "with"!)
   const primaryParts = cleaned
     .split(/[,;&]|\b(?:aur|and|plus|saath)\b|और|साथ/gi)
     .map((p) => p.trim())
@@ -209,6 +313,25 @@ function extractClauseAddOns(
   return picked;
 }
 
+const GENERIC_CATEGORY_ONLY_TOKENS = new Set([
+  "pizza", "pizzas", "piza", "pijja",
+  "burger", "burgers", "burgur",
+  "fries", "french",
+  "coke", "cola", "drink", "drinks", "cold", "beverage", "beverages",
+  "shake", "shakes", "coffee",
+  "pasta", "pastas", "momo", "momos",
+  "sandwich", "sandwiches", "wrap", "wraps",
+  "ice", "cream", "dessert", "desserts", "side", "sides",
+]);
+
+function isGenericCategoryOnlyQuery(cleanedQuery: string): boolean {
+  const tokens = cleanedQuery
+    .split(" ")
+    .filter((t) => t.length >= 2 && !FILLER_TOKENS.has(t));
+  if (tokens.length === 0) return true;
+  return tokens.every((t) => GENERIC_CATEGORY_ONLY_TOKENS.has(t));
+}
+
 function scoreMenuItemMatch(
   clause: string,
   cleanedQuery: string,
@@ -217,8 +340,12 @@ function scoreMenuItemMatch(
   const itemNorm = normalizeText(item.name);
   if (!itemNorm || !cleanedQuery) return 0;
 
-  // Reject combo/meal items unless the customer explicitly mentioned combo/meal/buddy
-  const queryHasCombo = /\b(?:combo|meal|buddy|duo|lovers|solo)\b/i.test(clause);
+  // Allow generic category noun ONLY inside findBestMenuItemForName when strictly 1 item exists on the menu!
+  const allowSingleUniqueCategoryMatch = false;
+  if (isGenericCategoryOnlyQuery(cleanedQuery) && !allowSingleUniqueCategoryMatch) return 0;
+
+  // Allow combo/meal items when the user explicitly says combo/meal OR names 2+ combo components ("burger with coke with fries")
+  const queryHasCombo = /\b(?:combo|meal|buddy|duo|lovers|solo|with|\+)\b/i.test(clause);
   const itemIsCombo = /\b(?:combo|meal|buddy|duo|lovers|solo)\b|^\d+\./i.test(item.name);
   if (itemIsCombo && !queryHasCombo) return 0;
 
@@ -268,6 +395,13 @@ function scoreMenuItemMatch(
     return 85 + Math.min(10, itemNorm.length / 5);
   }
   const qTokens = cleanedQuery.split(" ").filter((t) => t.length >= 2);
+  if (qTokens.length === 1 && qTokens[0]!.length >= 4) {
+    const itemTokens = itemNorm.split(" ");
+    if (itemTokens.includes(qTokens[0]!)) {
+      const extraCount = itemTokens.length - 1;
+      return Math.max(60, 78 - extraCount * 5);
+    }
+  }
   if (qTokens.length >= 2) {
     const itemTokens = new Set(itemNorm.split(" "));
     if (qTokens.every((t) => itemTokens.has(t))) {
@@ -289,10 +423,26 @@ export function findBestMenuItemForName(
     .join(" ");
   if (!normQuery || normQuery.length < 3) return null;
 
+  // If the phrase is purely a generic category word (e.g. "fries"), allow it ONLY when
+  // STRICTLY 1 non-combo available item on the entire menu matches that word!
+  // On menus with 2+ matches (e.g. 6 burgers / 6 fries), ALWAYS return null (zero blind auto-add!).
+  if (isGenericCategoryOnlyQuery(normQuery)) {
+    const qTokens = normQuery.split(" ").filter((t) => t.length >= 3);
+    if (qTokens.length === 0) return null;
+    const matches = liveMenu.items.filter((item) => {
+      if (/\b(?:combo|meal|buddy|duo|lovers|solo|free)\b|\+|^\d+\./i.test(item.name)) return false;
+      const itemNorm = normalizeText(item.name);
+      return qTokens.every((t) => itemNorm.includes(t));
+    });
+    return matches.length === 1 ? matches[0]! : null;
+  }
+
+  // Only allow HIGH-CONFIDENCE matches (>= 88) inside findBestMenuItemForName so partial
+  // 1-word matches never auto-inject unrequested items!
   let best: { item: MenuContextItem; score: number } | null = null;
   for (const item of liveMenu.items) {
     const score = scoreMenuItemMatch(spokenName, normQuery, item);
-    if (score >= 60 && (!best || score > best.score)) {
+    if (score >= 88 && (!best || score > best.score)) {
       best = { item, score };
     }
   }
@@ -347,8 +497,68 @@ export function extractMentionedMenuItems(
   if (clauses.length === 0) return [];
 
   const extracted: ExtractedMenuItemMention[] = [];
+  const consumedGlobalTokens = new Set<string>();
+
+  // Combo-First Resolution: if utterance (or clause) matches an exact combo covering >= 2 nouns,
+  // capture the SINGLE combo item and mark its tokens consumed so Fries/Coke aren't split or dropped!
+  const comboMatch = matchComboPhraseFirst(clean, liveMenu);
+  if (comboMatch && comboMatch.coverage >= 0.99) {
+    return [
+      {
+        clause: clean,
+        item: comboMatch.item,
+        quantity: comboMatch.quantity,
+        variantId: null,
+        variantName: null,
+        addOnInputs: [],
+        explicitNoAddOns: false,
+      },
+    ];
+  }
+  if (comboMatch && comboMatch.coverage >= 0.65) {
+    // Only keep the combo as a consumed match if the remaining unmatched noun is NOT a separate dropped item
+    const allTokens = normalizeText(clean)
+      .split(" ")
+      .filter((t) => t.length >= 3 && !FILLER_TOKENS.has(t) && !COMBO_STOP_TOKENS.has(t));
+    const unmatched = allTokens.filter((t) => !comboMatch.consumedTokens.has(t));
+    if (unmatched.length === 0) {
+      return [
+        {
+          clause: clean,
+          item: comboMatch.item,
+          quantity: comboMatch.quantity,
+          variantId: null,
+          variantName: null,
+          addOnInputs: [],
+          explicitNoAddOns: false,
+        },
+      ];
+    }
+    // Partial combo match (e.g. combo has Burger+Coke, user also asked for Fries!):
+    // keep the combo AND let the unmatched noun ("Fries") resolve separately below — ZERO silent drops!
+    extracted.push({
+      clause: clean,
+      item: comboMatch.item,
+      quantity: comboMatch.quantity,
+      variantId: null,
+      variantName: null,
+      addOnInputs: [],
+      explicitNoAddOns: false,
+    });
+    for (const tok of comboMatch.consumedTokens) consumedGlobalTokens.add(tok);
+  }
+
   for (const clause of clauses) {
     if (SKIP_CLAUSE_REGEX.test(clause)) continue;
+    // Skip clauses whose core tokens were already consumed by a matched combo above
+    if (consumedGlobalTokens.size > 0) {
+      const cTokens = normalizeText(clause)
+        .split(" ")
+        .filter((t) => t.length >= 3 && !FILLER_TOKENS.has(t) && !COMBO_STOP_TOKENS.has(t));
+      if (cTokens.length > 0 && cTokens.every((t) => consumedGlobalTokens.has(t))) {
+        continue;
+      }
+    }
     // Skip bare "extra onion" / "extra tomato" topping phrases even if queue isn't active
     if (
       /^\s*(?:extra|double|triple|एक्स्ट्रा|डबल|ट्रिपल)\s+/i.test(clause) &&
@@ -575,8 +785,15 @@ export function catchDroppedMultiItems(params: {
     if (q.status !== "completed") handledIds.add(q.menuItemId);
   }
 
-  // Only trigger catch-net when user mentioned 2+ items (or Gemini dropped an explicit comma item)
-  const shouldCatch = extracted.length >= 2;
+  // Demote multiItemCatcher to a non-destructive safety net:
+  // If Gemini ALREADY matched a combo/meal covering the phrase, DO NOT split/inject duplicate single items!
+  const geminiAlreadyHandledCombo = toolCalls.some((t) => {
+    if (t.name !== "addToCart" && t.name !== "openItemOptions") return false;
+    const item = params.menuContext.items.find((i) => i.id === t.args.menuItemId);
+    return Boolean(item && /\b(?:combo|meal|buddy|duo|lovers|solo|with)\b|\+/i.test(item.name));
+  });
+  // Only trigger catch-net when user mentioned 2+ items and Gemini didn't already resolve a combo
+  const shouldCatch = extracted.length >= 2 && !geminiAlreadyHandledCombo;
   const newlyQueuedCards: CustomizationQueueItem[] = [];
   if (shouldCatch) {
     for (const mention of extracted) {

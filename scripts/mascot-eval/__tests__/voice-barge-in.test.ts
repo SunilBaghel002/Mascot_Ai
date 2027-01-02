@@ -73,9 +73,9 @@ function main() {
     }),
     "none"
   );
-  // After grace period -> 7 × 20ms = 140ms triggers barge-in cleanly!
+  // After grace period -> 11 × 20ms = 220ms echo-safe sustain triggers barge-in cleanly!
   let fired = false;
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 12; i++) {
     const ev = detector.step({
       rms: 0.05,
       frameMs: 20,
