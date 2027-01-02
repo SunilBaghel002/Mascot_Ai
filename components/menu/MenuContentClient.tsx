@@ -8,7 +8,10 @@ import MenuItemCard, { type MenuItemData } from "@/components/menu/MenuItemCard"
 import ItemCustomizationModal from "@/components/menu/ItemCustomizationModal";
 import { useSearchParams, useRouter } from "next/navigation";
 import { isScheduleActive } from "@/lib/utils/timeHelper";
-import { MASCOT_OPEN_ITEM_EVENT } from "@/lib/mascot-bridge/MascotActionBridge";
+import {
+  MASCOT_CLOSE_ITEM_EVENT,
+  MASCOT_OPEN_ITEM_EVENT,
+} from "@/lib/mascot-bridge/MascotActionBridge";
 
 interface MenuContentClientProps {
   initialCategories: any[];
@@ -20,6 +23,25 @@ function normalizeFilterToken(value: string): string {
   return value.toLowerCase().trim().replace(/[\s_]+/g, "-");
 }
 
+const BROAD_MENU_FAMILY_KEYWORDS: Record<string, string[]> = {
+  pizza: ["pizza", "piza"],
+  burger: ["burger"],
+  momo: ["momo"],
+  shake: ["shake", "cold-coffee", "cold coffee"],
+  "cold-drink": ["cold-drink", "cold drink", "cola", "coke", "soda"],
+  drink: ["drink", "beverage", "mocktail", "cooler", "shake", "cold-coffee", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  beverage: ["drink", "beverage", "mocktail", "cooler", "shake", "cold-coffee", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  "ice-cream": ["ice-cream", "ice cream", "sundae"],
+  fries: ["fries", "french-fries", "french fries"],
+  pasta: ["pasta"],
+  sandwich: ["sandwich"],
+  side: ["side", "fries", "garlic-bread", "garlic bread", "dip", "nugget", "wrap"],
+  dessert: ["dessert", "brownie", "sundae", "cake", "lava", "choco", "ice-cream", "ice cream"],
+};
+
+const GENERIC_CATEGORY_QUERY_REGEX =
+  /^(?:all\s+)?(?:pizzas?|burgers?|drinks?|beverages?|cold\s*drinks?|shakes?|thick\s*shakes?|milkshakes?|ice[\s-]*creams?|mocktails?|coolers?|momos?|pastas?|sandwich(?:es)?|fries|french\s*fries|desserts?|sides?)$/i;
+
 function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   if (!categoryParam) return true;
   const target = normalizeFilterToken(categoryParam);
@@ -27,8 +49,17 @@ function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   const id = normalizeFilterToken(String(cat?.id || ""));
   const name = normalizeFilterToken(String(cat?.name || ""));
   if (slug === target || id === target || name === target) return true;
-  // Support broad category aliases like "pizza" -> "veg-pizza", "non-veg-pizza"
   const singular = target.replace(/s$/, "");
+  const familyTokens = BROAD_MENU_FAMILY_KEYWORDS[singular] ?? BROAD_MENU_FAMILY_KEYWORDS[target];
+  if (familyTokens) {
+    // STRICT token-boundary matching so "lassi" NEVER matches "c-lassi-c" (Classic Pizzas/Burgers!)
+    // and "tea" NEVER matches "s-tea-m"!
+    return familyTokens.some((tok) => {
+      const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokenRe = new RegExp(`(?:^|[\\s_/-])${escaped}(?:s|[\\s_/-]|$)`, "i");
+      return tokenRe.test(slug) || tokenRe.test(name);
+    });
+  }
   return (
     slug.includes(target) ||
     name.includes(target) ||
@@ -107,7 +138,8 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
         : "all";
 
   // Synchronously compute initial search and highlight state to avoid layout flashes
-  let initialSearch = urlQuery;
+  let initialSearch =
+    urlCategory && GENERIC_CATEGORY_QUERY_REGEX.test(urlQuery.trim()) ? "" : urlQuery;
   let initialHighlight = "";
 
   if (initialMenuItems.length > 0) {
@@ -174,7 +206,8 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
 
   // Sync filters & searchQuery with URL parameters (category, q, veg, maxPrice, item, customize)
   useEffect(() => {
-    let finalSearch = urlQuery;
+    let finalSearch =
+      urlCategory && GENERIC_CATEGORY_QUERY_REGEX.test(urlQuery.trim()) ? "" : urlQuery;
     let finalHighlight = "";
     let matchedItem: any = null;
 
@@ -232,8 +265,13 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
         focusAndHighlightItem(target, true);
       }
     };
+    const onMascotCloseItem = () => setItemToCustomize(null);
     window.addEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
-    return () => window.removeEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+    window.addEventListener(MASCOT_CLOSE_ITEM_EVENT, onMascotCloseItem);
+    return () => {
+      window.removeEventListener(MASCOT_OPEN_ITEM_EVENT, onMascotOpenItem);
+      window.removeEventListener(MASCOT_CLOSE_ITEM_EVENT, onMascotCloseItem);
+    };
   }, [initialMenuItems, focusAndHighlightItem]);
 
   // Handle automatic focus from header search trigger

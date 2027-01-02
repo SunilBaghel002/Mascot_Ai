@@ -1,4 +1,3 @@
-import { cartPlanSchema, cartEditSchema, focusSchema, lastDeletedSchema } from "./cartPlanSchema";
 import { z } from "zod";
 import type {
   MascotCartItemSnapshot,
@@ -31,6 +30,24 @@ export const MascotMoodSchema = z.enum([
 ]);
 
 export const MascotOrderTypeSchema = z.enum(["DINE_IN", "PICKUP", "DELIVERY"]);
+
+export const MascotPaymentMethodSchema = z.enum([
+  "COUNTER_CASH_OR_UPI",
+  "COD",
+  "UPI_ON_DELIVERY",
+  "PICKUP_PAY_AT_COUNTER",
+  "PICKUP_PAY_NOW_UPI_NUMBER",
+]);
+
+export const CheckoutFlowStateSchema = z.object({
+  inCheckout: z.boolean(),
+  orderTypeConfirmed: z.boolean(),
+  orderType: MascotOrderTypeSchema.nullable(),
+  customerInfoCollected: z.boolean(),
+  paymentMethodConfirmed: z.boolean(),
+  paymentMethod: MascotPaymentMethodSchema.nullable(),
+  hasSeenSummary: z.boolean(),
+});
 
 export const ConversationStateSchema = z.enum([
   "GREETING",
@@ -122,21 +139,202 @@ export const RemoveFromCartArgsSchema = z.object({
 
 export const SetOrderTypeArgsSchema = z.object({
   orderType: MascotOrderTypeSchema,
+  paymentMethod: MascotPaymentMethodSchema.optional(),
+});
+
+export const ClearCartArgsSchema = z.object({
+  reason: z.string().max(120).optional(),
 });
 
 export const ShowOrderSummaryArgsSchema = z.record(z.string(), z.never());
+
+export const OpenCartArgsSchema = z.object({
+  highlightLatest: z.boolean().optional(),
+});
+
+export const CloseCartArgsSchema = z.record(z.string(), z.never());
 
 export const SetCustomerInfoArgsSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   phone: z.string().regex(INDIAN_MOBILE_REGEX, "Invalid 10-digit Indian mobile number").optional(),
   deliveryAddress: z.string().trim().min(5).max(500).optional(),
   orderType: MascotOrderTypeSchema.optional(),
+  paymentMethod: MascotPaymentMethodSchema.optional(),
 });
 
 export const RequestDeliveryLocationArgsSchema = z.record(z.string(), z.never());
 
 export const RequestOrderConfirmationArgsSchema = z.object({
   summaryReadBack: z.boolean(),
+});
+
+export const MascotInputSourceSchema = z.enum(["voice", "text", "chip"]);
+
+export const QueuedAddOnSelectionSchema = z.object({
+  addOnId: z.string().min(1),
+  name: z.string().min(1),
+  quantity: z.number().int().min(1).max(5),
+  unitPrice: z.number().finite().min(0),
+  lineTotal: z.number().finite().min(0),
+});
+
+export const CustomizationQueueItemSchema = z.object({
+  queueItemId: z.string().min(1),
+  menuItemId: z.string().min(1),
+  itemName: z.string().min(1),
+  itemQuantity: z.number().int().min(1).max(20),
+  selectedVariantId: z.string().min(1).nullable(),
+  selectedVariantName: z.string().min(1).nullable(),
+  availableVariants: z.array(
+    z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      fullPrice: z.number().finite().min(0),
+    })
+  ),
+  selectedAddOns: z.array(QueuedAddOnSelectionSchema),
+  availableAddOnsForCurrentVariant: z.array(
+    z.object({
+      addOnId: z.string().min(1),
+      name: z.string().min(1),
+      addonGroup: z.string().nullable().optional(),
+      unitPrice: z.number().finite().min(0),
+    })
+  ),
+  needsVariant: z.boolean(),
+  needsAddOnCheck: z.boolean(),
+  authoritativeUnitPrice: z.number().finite().min(0),
+  authoritativeLineTotal: z.number().finite().min(0),
+  status: z.enum(["pending", "active", "completed"]),
+});
+
+export const ModifyCartItemAddOnsArgsSchema = z.object({
+  cartItemId: z.string().min(1).optional(),
+  menuItemId: z.string().min(1).optional(),
+  operations: z
+    .array(
+      z.object({
+        action: z.enum(["add", "remove", "set_quantity"]),
+        addOnId: z.string().min(1),
+        name: z.string().min(1).optional(),
+        price: z.number().finite().min(0).optional(),
+        quantity: z.number().int().min(0).max(5).optional(),
+      })
+    )
+    .min(1),
+});
+
+export const ReplaceCartItemArgsSchema = z.object({
+  oldCartItemId: z.string().min(1).optional(),
+  oldMenuItemId: z.string().min(1).optional(),
+  newMenuItemId: z.string().min(1),
+  newItemName: z.string().min(1).optional(),
+  newVariantId: z.string().min(1).nullable().optional(),
+  newVariantName: z.string().min(1).nullable().optional(),
+  newAddOns: z
+    .array(
+      z.object({
+        id: z.string().min(1).optional(),
+        addOnId: z.string().min(1).optional(),
+        name: z.string().min(1).optional(),
+        price: z.number().finite().min(0).optional(),
+        quantity: z.number().int().min(1).max(5),
+      })
+    )
+    .optional(),
+  newQuantity: z.number().int().min(1).max(20).optional(),
+  newAuthoritativeUnitPrice: z.number().finite().min(0).optional(),
+});
+
+export const RecommendedItemMemorySchema = z.object({
+  menuItemId: z.string().min(1),
+  itemName: z.string().min(1),
+  variantId: z.string().min(1).nullable().optional(),
+  variantName: z.string().min(1).nullable().optional(),
+  suggestedAddOns: z
+    .array(
+      z.object({
+        addOnId: z.string().min(1),
+        name: z.string().min(1),
+        quantity: z.number().int().min(1).max(5),
+      })
+    )
+    .optional(),
+  hasAddOns: z.boolean(),
+  addOnCount: z.number().int().min(0),
+  startingPrice: z.number().finite().min(0),
+  reason: z.string().max(80).optional(),
+});
+
+export const SessionWorkingMemorySchema = z.object({
+  lastRecommendedItems: z.array(RecommendedItemMemorySchema).max(4),
+  lastDisplayedCategory: z.string().max(120).nullable().optional(),
+  lastSearchQuery: z.string().max(120).nullable().optional(),
+  userPreferences: z.object({
+    wantsMultipleAddOns: z.boolean().optional(),
+    preferredSize: z.enum(["small", "medium", "large"]).nullable().optional(),
+    pricePreference: z.enum(["most_expensive", "cheapest"]).nullable().optional(),
+    dietaryNote: z.string().max(80).nullable().optional(),
+  }),
+  lastCartMutation: z
+    .object({
+      action: z.enum(["add", "replace", "remove", "modify_addons", "update_qty"]),
+      oldItemName: z.string().max(150).optional(),
+      newItemName: z.string().max(150).optional(),
+      turnNumber: z.number().int().min(0),
+    })
+    .nullable()
+    .optional(),
+  rollingContextNotes: z.array(z.string().max(180)).max(6),
+});
+
+export const OrderMultipleItemsArgsSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        menuItemId: z.string().min(1).optional(),
+        itemName: z.string().min(1),
+        quantity: z.number().int().min(1).max(20).default(1),
+        variantName: z.string().min(1).nullable().optional(),
+        addOns: z
+          .array(
+            z.object({
+              name: z.string().min(1),
+              quantity: z.number().int().min(1).max(5).optional(),
+            })
+          )
+          .optional(),
+        explicitNoAddOns: z.boolean().optional(),
+      })
+    )
+    .min(1)
+    .max(10),
+});
+
+export const ReconciledCartSummarySchema = z.object({
+  items: z.array(MascotCartItemSnapshotSchema),
+  itemCount: z.number().int().min(0),
+  subtotal: z.number().finite().min(0),
+});
+
+export const ResolveMenuCriteriaOrderArgsSchema = z.object({
+  category: z.string().min(1).optional(),
+  itemSort: z.enum(["most_expensive", "cheapest"]).optional(),
+  variantPreference: z
+    .enum(["most_expensive", "cheapest", "small", "medium", "large"])
+    .optional(),
+  requireAddOnsAvailable: z.boolean().optional(),
+  minAddOnCount: z.number().int().min(1).max(20).optional(),
+  addOnSelection: z
+    .object({
+      mode: z.enum(["most_expensive", "cheapest", "all", "named"]),
+      count: z.number().int().min(1).max(10).optional(),
+      names: z.array(z.string().min(1)).optional(),
+      quantity: z.number().int().min(1).max(5),
+    })
+    .optional(),
+  itemQuantity: z.number().int().min(1).max(20).optional(),
+  action: z.enum(["recommend", "add_to_cart", "queue_customize"]),
 });
 
 export const SubmitOrderToPOSArgsSchema = z.object({
@@ -151,10 +349,17 @@ export const MascotToolCallSchema = z.discriminatedUnion("name", [
   z.object({ name: z.literal("updateCartItem"), args: UpdateCartItemArgsSchema }),
   z.object({ name: z.literal("removeFromCart"), args: RemoveFromCartArgsSchema }),
   z.object({ name: z.literal("setOrderType"), args: SetOrderTypeArgsSchema }),
+  z.object({ name: z.literal("clearCart"), args: ClearCartArgsSchema }),
+  z.object({ name: z.literal("openCart"), args: OpenCartArgsSchema }),
+  z.object({ name: z.literal("closeCart"), args: CloseCartArgsSchema }),
   z.object({ name: z.literal("showOrderSummary"), args: ShowOrderSummaryArgsSchema }),
   z.object({ name: z.literal("setCustomerInfo"), args: SetCustomerInfoArgsSchema }),
   z.object({ name: z.literal("requestDeliveryLocation"), args: RequestDeliveryLocationArgsSchema }),
   z.object({ name: z.literal("requestOrderConfirmation"), args: RequestOrderConfirmationArgsSchema }),
+  z.object({ name: z.literal("modifyCartItemAddOns"), args: ModifyCartItemAddOnsArgsSchema }),
+  z.object({ name: z.literal("replaceCartItem"), args: ReplaceCartItemArgsSchema }),
+  z.object({ name: z.literal("orderMultipleItems"), args: OrderMultipleItemsArgsSchema }),
+  z.object({ name: z.literal("resolveMenuCriteriaOrder"), args: ResolveMenuCriteriaOrderArgsSchema }),
   z.object({ name: z.literal("submitOrderToPOS"), args: SubmitOrderToPOSArgsSchema }),
 ]);
 
@@ -163,30 +368,48 @@ export const MascotToolCallSchema = z.discriminatedUnion("name", [
 export const MascotChatRequestSchema = z.object({
   sessionId: z.string().min(1).max(128),
   transcript: z.string().max(1000),
-  journey: z.object({
-    cartId: z.uuid(),
-    turnId: z.uuid().optional(),
-    plan: cartPlanSchema.optional(),
-    focus: focusSchema.optional(),
-    lastDeleted: lastDeletedSchema.optional(),
-    pending: z.enum(["checkout", "confirm", "details", "other"]),
-    quote: z.string().max(100).optional(),
-    changed: z.boolean(),
-    fee: z.number().nonnegative(),
-    coordinates: z.object({ lat: z.number(), lng: z.number() }).optional(),
-    references: z.array(z.string().max(128)).max(8),
-    lastCartId: z.uuid().optional(),
-    activeItemId: z.string().max(128).optional(),
-    preferences: z.array(z.string().max(120)).max(3),
-  }).optional(),
+  inputSource: MascotInputSourceSchema.optional(),
   history: z.array(MascotHistoryTurnSchema).max(12),
   cartSnapshot: z.array(MascotCartItemSnapshotSchema),
+  customizationQueue: z.array(CustomizationQueueItemSchema).max(12).optional(),
+  categoryPickers: z
+    .array(
+      z.object({
+        pickerId: z.string().min(1).max(80),
+        categorySlug: z.string().min(1).max(60),
+        title: z.string().min(1).max(80),
+        quantity: z.number().int().min(1).max(20),
+        options: z
+          .array(
+            z.object({
+              menuItemId: z.string().min(1).max(100),
+              name: z.string().min(1).max(160),
+              startingPrice: z.number().finite().min(0),
+              isVeg: z.boolean(),
+              requiresCustomization: z.boolean(),
+            })
+          )
+          .max(12),
+      })
+    )
+    .max(6)
+    .optional(),
+  workingMemory: SessionWorkingMemorySchema.optional(),
+  checkoutFlow: CheckoutFlowStateSchema.optional(),
+  confirmationToken: z.string().max(160).optional(),
   customerContext: z.object({
     savedName: z.string().max(100).optional(),
     name: z.string().max(100).optional(),
     phone: z.string().max(20).optional(),
     orderType: MascotOrderTypeSchema.optional(),
+    paymentMethod: MascotPaymentMethodSchema.optional(),
     hasDeliveryGps: z.boolean(),
+    coordinates: z
+      .object({
+        lat: z.number().finite(),
+        lng: z.number().finite(),
+      })
+      .optional(),
     deliveryAddress: z.string().max(500).optional(),
     currentPage: z.string().max(200),
     hasSeenSummary: z.boolean(),
@@ -194,14 +417,40 @@ export const MascotChatRequestSchema = z.object({
 });
 
 export const MascotChatResponseSchema = z.object({
-  plan: cartPlanSchema.optional(),
-  edit: cartEditSchema.optional(),
   replyTextHindi: z.string().max(1000),
   displayText: z.string().max(1000),
   mood: MascotMoodSchema,
   toolCalls: z.array(MascotToolCallSchema),
   quickChips: z.array(MascotQuickChipSchema).max(6),
   needsConfirmation: z.boolean(),
+  customizationQueue: z.array(CustomizationQueueItemSchema).max(12).optional(),
+  categoryPickers: z
+    .array(
+      z.object({
+        pickerId: z.string().min(1).max(80),
+        categorySlug: z.string().min(1).max(60),
+        title: z.string().min(1).max(80),
+        quantity: z.number().int().min(1).max(20),
+        options: z
+          .array(
+            z.object({
+              menuItemId: z.string().min(1).max(100),
+              name: z.string().min(1).max(160),
+              startingPrice: z.number().finite().min(0),
+              isVeg: z.boolean(),
+              requiresCustomization: z.boolean(),
+            })
+          )
+          .max(12),
+      })
+    )
+    .max(6)
+    .optional(),
+  workingMemory: SessionWorkingMemorySchema.optional(),
+  checkoutFlow: CheckoutFlowStateSchema.optional(),
+  reconciledCart: ReconciledCartSummarySchema.optional(),
+  confirmationToken: z.string().max(160).optional(),
+  dryRunOrderNumber: z.string().max(64).optional(),
   errorCode: MascotErrorCodeSchema.optional(),
   latencyMs: z.number().finite().min(0),
 });

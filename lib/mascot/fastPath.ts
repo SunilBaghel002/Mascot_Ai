@@ -85,8 +85,25 @@ function findActiveCategory(
   rawNormalized: string
 ): MenuContextCategory | undefined {
   for (const slug of candidateSlugs) {
-    const found = liveMenu.categories.find((c) => c.slug.toLowerCase() === slug);
-    if (found) return found;
+    const exact = liveMenu.categories.find((c) => c.slug.toLowerCase() === slug);
+    if (exact) return exact;
+  }
+  // Support UUID-suffixed live DB slugs (e.g. "pizzas-d0f99a5e", "classic-burgers-655556cf", "cold-drink-df88cd4d")
+  for (const slug of candidateSlugs) {
+    const prefix = liveMenu.categories.find(
+      (c) =>
+        c.slug.toLowerCase().startsWith(`${slug}-`) ||
+        c.name.toLowerCase().trim() === slug
+    );
+    if (prefix) return prefix;
+  }
+  for (const slug of candidateSlugs) {
+    const partial = liveMenu.categories.find(
+      (c) =>
+        c.slug.toLowerCase().includes(slug) ||
+        c.name.toLowerCase().includes(slug.replace(/-/g, " "))
+    );
+    if (partial) return partial;
   }
   return liveMenu.categories.find(
     (c) =>
@@ -104,10 +121,13 @@ function buildTopItemChips(liveMenu: LiveMenuContext, categorySlug: string): Mas
         item.variants.length > 0
           ? Math.min(...item.variants.map((v) => v.price))
           : item.displayPrice;
+      const shortName =
+        item.name.length > 44 ? `${item.name.slice(0, 43).trimEnd()}…` : item.name;
+      const chipLabel = `${shortName} ₹${startPrice}`.slice(0, 60);
       return {
         id: `fp-item-${item.id.slice(0, 8)}`,
-        label: `${item.name} ₹${startPrice}`,
-        value: `${item.name} add karo`,
+        label: chipLabel,
+        value: `${shortName} add karo`,
       };
     });
 }
@@ -125,6 +145,7 @@ function isOffScheduleCategoryName(liveMenu: LiveMenuContext, candidateSlugs: st
  */
 export function tryDeterministicFastPath(params: {
   transcript: string;
+  inputSource?: "voice" | "text" | "chip";
   cartSnapshot: MascotCartItemSnapshot[];
   customerContext: MascotChatRequest["customerContext"];
   previousState: ConversationState;
@@ -134,6 +155,7 @@ export function tryDeterministicFastPath(params: {
 }): FastPathResult | null {
   const {
     transcript,
+    inputSource = "voice",
     cartSnapshot,
     customerContext,
     previousState,
@@ -141,6 +163,10 @@ export function tryDeterministicFastPath(params: {
     liveMenu,
     startedAt,
   } = params;
+
+  // CRITICAL (Problem 1): NEVER intercept free-form voice or typed sentences with keyword matching!
+  // Only explicit UI button clicks (inputSource === "chip") hit the deterministic fast-path.
+  if (inputSource !== "chip") return null;
 
   const clean = normalizeInput(transcript);
   if (!clean) return null;
@@ -208,11 +234,17 @@ export function tryDeterministicFastPath(params: {
     const matchedCat = findActiveCategory(liveMenu, alias.slugs, clean);
     if (!matchedCat) return null;
 
-    const reply = `जी, ये रहे हमारे ${alias.labelHi}! कौन सा चुनना चाहेंगे?`;
+    const isBroadSingleWord = /^(?:pizza|pizzas|piza|pijja|burger|burgers|burgur|momo|momos|drink|drinks|cold\s+drinks?|beverage|beverages|thanda|side|sides|snack|snacks|starters?|pasta|sandwich|पिज़्ज़ा|पिज्जा|बर्गर|मोमो|ड्रिंक्स?|कोल्ड\s+ड्रिंक्स?|ठंडा|साइड्स?|स्नैक्स|पास्ता|सैंडविच)(?:\s+(?:dikhao|dikhaiye|menu|list|options?|chahiye|dekhna(?:\s+hai)?|दिखाओ|दिखाइए|चाहिए|मेनू))?$/i.test(
+      clean
+    );
+    const broadSlug = alias.slugs[0]!.replace(/s$/, "");
+    const reply = `ये लीजिए, सभी ${alias.labelHi} स्क्रीन पर दिखा दिए हैं!`;
     const toolCalls: MascotToolCall[] = [
       {
         name: "filterMenu",
-        args: { categorySlug: matchedCat.slug, categoryName: matchedCat.name },
+        args: isBroadSingleWord
+          ? { categorySlug: broadSlug, categoryName: `सभी ${alias.labelHi}` }
+          : { categorySlug: matchedCat.slug, categoryName: matchedCat.name },
       },
     ];
     return finalize(
@@ -378,7 +410,7 @@ export function tryDeterministicFastPath(params: {
   // 5. Pure Checkout Trigger Chip (only when cart non-empty)
   if (CHECKOUT_EXACT_REGEX.test(clean) && cartSnapshot.length > 0) {
     if (!customerContext.orderType) {
-      const reply = "जी, ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?";
+      const reply = "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?";
       return finalize(
         "checkout_trigger",
         {

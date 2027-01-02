@@ -108,6 +108,7 @@ function run(transcript: string, opts?: { cart?: typeof sampleCart; state?: "GRE
   const t0 = Date.now();
   const res = tryDeterministicFastPath({
     transcript,
+    inputSource: "chip",
     cartSnapshot: opts?.cart ?? [],
     customerContext: {
       currentPage: "/menu",
@@ -130,12 +131,12 @@ function run(transcript: string, opts?: { cart?: typeof sampleCart; state?: "GRE
 function main() {
   console.log("\nFast-Path Router Tests:");
 
-  // 1. Pure category navigation hits
+  // 1. Pure broad category navigation hits (return grouped family slugs so all sub-sections show together)
   for (const [utt, expectedSlug] of [
     ["Pizza dikhao", "pizza"],
-    ["Burger dikhao", "burgers"],
-    ["Drinks dikhao", "beverages"],
-    ["Sides dikhao", "sides"],
+    ["Burger dikhao", "burger"],
+    ["Drinks dikhao", "beverage"],
+    ["Sides dikhao", "side"],
   ] as const) {
     const r = run(utt);
     assert.ok(r, `Expected fast-path hit for "${utt}"`);
@@ -187,6 +188,25 @@ function main() {
     assert.equal(run(complex, { cart: sampleCart }), null, `Expected null fall-through for "${complex}"`);
   }
   console.log("  ✅ Complex, multi-item, negation, and off-schedule queries safely fall through to Gemini");
+
+  // 6. Voice & typed text MUST bypass keyword fast-path (Problem 1)
+  for (const src of ["voice", "text"] as const) {
+    assert.equal(
+      tryDeterministicFastPath({
+        transcript: "Pizza dikhao",
+        inputSource: src,
+        cartSnapshot: [],
+        customerContext: { currentPage: "/menu", hasSeenSummary: false, hasDeliveryGps: false },
+        previousState: "GREETING",
+        historyLength: 0,
+        liveMenu: fixtureMenu,
+        startedAt: Date.now(),
+      }),
+      null,
+      `inputSource='${src}' must bypass keyword fast-path`
+    );
+  }
+  console.log("  ✅ Voice and text inputs bypass keyword fast-path (chip-only routing)");
 
   console.log("\nAll Fast-Path Router tests PASSED!\n");
 }

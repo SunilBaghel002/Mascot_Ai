@@ -15,12 +15,14 @@ import {
   Pizza as PizzaIcon, 
   ShoppingCart as CartIcon,
   Tag,
-  Award
+  Award,
+  UtensilsCrossed
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useCartStore } from "@/store/cart";
 import { useLocationStore } from "@/store/location";
 import { useEntryStore } from "@/store/entry";
+import { useMascotStore } from "@/lib/mascot-bridge/useMascotStore";
 
 const subscribeNoop = () => () => {};
 const getClientSnapshot = () => true;
@@ -33,18 +35,27 @@ export default function Header() {
   const router = useRouter();
   const isHome = pathname === "/";
   const homeMode = useEntryStore((s) => s.homeMode);
-  const setHomeMode = useEntryStore((s) => s.setHomeMode);
+  const isVoiceOrderPage = pathname === "/voice-order";
 
-  const openAiHost = () => {
-    setMobileMenuOpen(false);
-    router.push("/voice-order");
-  };
-  
   const mounted = useSyncExternalStore(
     subscribeNoop,
     getClientSnapshot,
     getServerSnapshot
   );
+  const showOrderManually = mounted && isVoiceOrderPage;
+
+  const openAiHost = () => {
+    setMobileMenuOpen(false);
+    router.push("/voice-order");
+  };
+
+  const handleOrderManually = () => {
+    setMobileMenuOpen(false);
+    useMascotStore.getState().setOpen(false);
+    if (isVoiceOrderPage || isHome) {
+      router.push("/menu");
+    }
+  };
   const [scrolled, setScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -108,23 +119,34 @@ export default function Header() {
                   {link.label}
                 </Link>
               ))}
-              <button
-                type="button"
-                onClick={openAiHost}
-                className={`ml-2 inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1 rounded-full border text-xs font-bold transition-all cursor-pointer ${
-                  mounted && ((isHome && homeMode === "mascot") || pathname === "/voice-order")
-                    ? "bg-primary/8 border-primary/40 text-primary shadow-2xs"
-                    : "bg-warm-50 hover:bg-primary/8 border-warm-200 text-warm-900 hover:text-primary"
-                }`}
-              >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/mascot/bunny-avatar.webp"
-                  alt=""
-                  className="w-6 h-6 rounded-full object-cover object-top bg-white"
-                />
-                <span>AI Host</span>
-              </button>
+              {showOrderManually ? (
+                <button
+                  type="button"
+                  onClick={handleOrderManually}
+                  className="ml-2 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-warm-900 hover:bg-black text-white text-xs font-bold shadow-2xs transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <UtensilsCrossed className="w-3.5 h-3.5" />
+                  <span>Order Manually</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={openAiHost}
+                  className={`ml-2 inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1 rounded-full border text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                    mounted && isHome && homeMode === "mascot"
+                      ? "bg-primary/8 border-primary/40 text-primary shadow-2xs"
+                      : "bg-warm-50 hover:bg-primary/8 border-warm-200 text-warm-900 hover:text-primary"
+                  }`}
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/mascot/bunny-avatar.webp"
+                    alt=""
+                    className="w-6 h-6 rounded-full object-cover object-top bg-white"
+                  />
+                  <span>AI Host</span>
+                </button>
+              )}
             </nav>
           </div>
 
@@ -281,19 +303,30 @@ export default function Header() {
                     {link.label}
                   </Link>
                 ))}
-                <button
-                  type="button"
-                  onClick={openAiHost}
-                  className="mt-2 flex items-center gap-3 px-4 py-3 rounded-xl bg-[#fbf7f0] border border-primary/25 text-warm-900 font-bold hover:bg-primary/8 hover:text-primary transition-colors cursor-pointer text-left"
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src="/mascot/bunny-avatar.webp"
-                    alt=""
-                    className="w-6 h-6 rounded-full object-cover object-top bg-white shrink-0"
-                  />
-                  Talk to AI Host
-                </button>
+                {showOrderManually ? (
+                  <button
+                    type="button"
+                    onClick={handleOrderManually}
+                    className="mt-2 flex items-center gap-3 px-4 py-3 rounded-xl bg-warm-900 hover:bg-black text-white font-bold transition-colors cursor-pointer text-left"
+                  >
+                    <UtensilsCrossed className="w-5 h-5 shrink-0" />
+                    Order Manually
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={openAiHost}
+                    className="mt-2 flex items-center gap-3 px-4 py-3 rounded-xl bg-[#fbf7f0] border border-primary/25 text-warm-900 font-bold hover:bg-primary/8 hover:text-primary transition-colors cursor-pointer text-left"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src="/mascot/bunny-avatar.webp"
+                      alt=""
+                      className="w-6 h-6 rounded-full object-cover object-top bg-white shrink-0"
+                    />
+                    Talk to AI Host
+                  </button>
+                )}
               </nav>
 
               <div className="mt-auto border-t border-warm-200 pt-4">

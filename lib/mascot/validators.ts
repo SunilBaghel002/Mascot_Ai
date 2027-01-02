@@ -49,6 +49,12 @@ import type {
   MascotToolCall,
 } from "@/types/mascot";
 
+export { resolveReferenceFromMemory } from "./workingMemory";
+export {
+  computeReconciledCartSummary,
+  hasExplicitCheckoutIntent,
+} from "./part2Processor";
+
 export interface Layer4SessionState {
   sessionId: string;
   hasSeenSummary: boolean;
@@ -936,8 +942,8 @@ export function validateAndSanitizeToolCalls(
             suggestedMood = "order_confirmed";
             dryRunOrderNumber = consumed.existingOrderNumber;
             rewritePromptHint = consumed.existingOrderNumber
-              ? `आपका ऑर्डर पहले ही कन्फ़र्म हो चुका है जी (ऑर्डर नंबर ${consumed.existingOrderNumber}) — दोबारा भेजने की ज़रूरत नहीं है।`
-              : "आपका ऑर्डर पहले ही कन्फ़र्म हो चुका है जी — दोबारा भेजने की ज़रूरत नहीं है।";
+              ? `धन्यवाद जी! आपका ऑर्डर कन्फ़र्म हो चुका है (ऑर्डर नंबर ${consumed.existingOrderNumber}) — Hello Pizza Cafe में फिर से आइएगा!`
+              : "धन्यवाद जी! आपका ऑर्डर कन्फ़र्म हो चुका है — Hello Pizza Cafe में फिर से आइएगा!";
           } else {
             suggestedMood = "confused";
           }

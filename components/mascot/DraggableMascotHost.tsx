@@ -15,6 +15,8 @@ interface DraggableMascotHostProps {
   isMicActive: boolean;
   bubbleText: string;
   isSpeaking?: boolean;
+  zIndexClassName?: string;
+  onHostSideChange?: (side: "left" | "right" | "hidden") => void;
 }
 
 const DESKTOP_W = 196;
@@ -67,6 +69,8 @@ export default function DraggableMascotHost({
   isMicActive,
   bubbleText,
   isSpeaking = false,
+  zIndexClassName = "z-50",
+  onHostSideChange,
 }: DraggableMascotHostProps) {
   const dragControls = useDragControls();
   const [viewport, setViewport] = useState({ w: 1280, h: 800 });
@@ -134,6 +138,20 @@ export default function DraggableMascotHost({
     });
   }, [hostW, hostH, viewport.w, viewport.h]);
 
+  useEffect(() => {
+    if (!onHostSideChange) return;
+    if (minimized) {
+      onHostSideChange("hidden");
+      return;
+    }
+    if (!pos) {
+      onHostSideChange(viewport.w < 640 ? "right" : "left");
+      return;
+    }
+    const centerRatio = (pos.x + hostW / 2) / Math.max(1, viewport.w);
+    onHostSideChange(centerRatio < 0.5 ? "left" : "right");
+  }, [hostW, minimized, onHostSideChange, pos, viewport.w]);
+
   if (!pos) return null;
 
   // Show speech bubble strictly while she is actively speaking (hides immediately when done!).
@@ -191,7 +209,7 @@ export default function DraggableMascotHost({
         facingRef.current = nextFacing;
         setFacing(nextFacing);
       }}
-      className="fixed top-0 left-0 z-50 touch-none select-none"
+      className={`fixed top-0 left-0 ${zIndexClassName} touch-none select-none`}
       style={{ width: hostW, height: hostH }}
     >
       {minimized ? (

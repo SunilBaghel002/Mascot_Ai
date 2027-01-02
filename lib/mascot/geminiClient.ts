@@ -4,7 +4,10 @@ import {
   type Content,
   type FunctionDeclaration,
 } from "@google/genai";
-import { buildSystemInstruction } from "./systemPrompt";
+import {
+  buildDynamicTurnContext,
+  buildStaticSystemInstruction,
+} from "./systemPrompt";
 import {
   finalizeChatResponse,
   logMascotTelemetry,
@@ -31,7 +34,8 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       properties: {
         categorySlug: {
           type: Type.STRING,
-          description: "Exact category ID from MENU_CONTEXT CATS (e.g. c1, c2).",
+          description:
+            'For broad browsing ("pizza dikhao", "burger dikhao", "drinks dikhao", "momos dikhao"), pass broad family slug ("pizza", "burger", "drink", "momo", "pasta", "sandwich") with NO searchQuery so ALL sub-sections show together. For a specific sub-category ("premium pizza"), pass the exact CATS alias (e.g. c1, c2).',
         },
         categoryName: {
           type: Type.STRING,
@@ -142,6 +146,40 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "clearCart",
+    description:
+      "Empties the entire cart, pending customization cards, and order summary. ONLY call when the user EXPLICITLY asks to empty/clear the cart or cancel the entire order (e.g., 'clear cart', 'cart empty kar do', 'cart khali kar do', 'sab hata do', 'order cancel kar do', 'start over'). NEVER call on 'kuch nahi chahiye', 'nahi', or declining an upsell/topping!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reason: { type: Type.STRING, description: "Optional short reason (e.g. user_requested_reset)." },
+      },
+    },
+  },
+  {
+    name: "openCart",
+    description:
+      "Opens the read-only cart view on screen whenever the user asks to see/check their cart or says 'card dikhao' / 'कार्ट दिखा दो' / 'कार्ड दिखा दीजिए'. NEVER starts checkout or asks Dine-In/Pickup!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        highlightLatest: {
+          type: Type.BOOLEAN,
+          description: "Highlight the most recently added item if helpful.",
+        },
+      },
+    },
+  },
+  {
+    name: "closeCart",
+    description:
+      "Closes the cart overlay when the user says 'cart band kar do' or 'close cart'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
     name: "showOrderSummary",
     description:
       "Displays the itemized cart bill (Subtotal + 5% GST + Delivery Fee + Grand Total) before collecting final confirmation.",
@@ -194,19 +232,139 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
       required: ["summaryReadBack"],
     },
   },
-  // Retain the legacy wire contract for older consumers and recorded evals.
   {
-    name: "submitOrderToPOS",
-    description: "Reserved for server checkout. Unavailable to the model.",
+    name: "modifyCartItemAddOns",
+    description:
+      "Modifies add-ons IN-PLACE on an existing cart item WITHOUT deleting the parent pizza/item! ALWAYS use this instead of removeFromCart when the user asks to add, remove, or change quantity of add-ons/toppings on a cart item.",
     parameters: {
       type: Type.OBJECT,
-      properties: { userConfirmed: { type: Type.BOOLEAN }, idempotencyKey: { type: Type.STRING } },
+      properties: {
+        cartItemId: {
+          type: Type.STRING,
+          description: "Exact cartItemId from CART_SNAPSHOT (preferred).",
+        },
+        menuItemId: {
+          type: Type.STRING,
+          description: "Fallback menuItemId if only one matching item exists in cart.",
+        },
+        operations: {
+          type: Type.ARRAY,
+          description: "One or more add/remove/set_quantity add-on operations.",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              action: {
+                type: Type.STRING,
+                enum: ["add", "remove", "set_quantity"],
+              },
+              addOnId: {
+                type: Type.STRING,
+                description: "Exact addOn ID from MENU_CONTEXT.",
+              },
+              quantity: {
+                type: Type.INTEGER,
+                description: "Quantity delta for add/remove (default 1) or exact target for set_quantity (0 removes).",
+              },
+            },
+            required: ["action", "addOnId"],
+          },
+        },
+      },
+      required: ["operations"],
+    },
+  },
+  {
+    name: "replaceCartItem",
+    description:
+      "Atomically replaces an existing cart item with another live menu item (e.g. 'replace the previous pizza with the newly recommended pizza'). NEVER call showOrderSummary or requestOrderConfirmation in the same turn!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        oldCartItemId: { type: Type.STRING, description: "Exact cartItemId from CART_SNAPSHOT." },
+        oldMenuItemId: { type: Type.STRING, description: "Fallback menuItemId if cartItemId omitted." },
+        newMenuItemId: { type: Type.STRING, description: "Exact live DB menuItemId of replacement item." },
+        newVariantId: { type: Type.STRING, description: "Optional variantId if user already picked size." },
+        newQuantity: { type: Type.INTEGER, description: "Optional quantity; defaults to old item quantity." },
+      },
+      required: ["newMenuItemId"],
+    },
+  },
+  {
+    name: "orderMultipleItems",
+    description:
+      "PREFERRED batch tool whenever the user orders 1 or more items (especially separated by commas, 'aur', 'and', '1 ... 1 ...', 'ek ... ek ...'). Populate EVERY mentioned item inside the `items` array in one shot so zero items are ever dropped! NEVER pass add-on IDs here — use the real dish/pizza name.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        items: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              menuItemId: { type: Type.STRING, description: "Optional live DB MenuItem ID (never an AddOn ID)." },
+              itemName: { type: Type.STRING, description: "Exact or spoken dish name (e.g. 'plain blend pizza', 'Sweet Corn')." },
+              quantity: { type: Type.INTEGER, description: "Quantity (default 1)." },
+              variantName: { type: Type.STRING, description: "Optional size (Small, Medium, Large)." },
+              explicitNoAddOns: { type: Type.BOOLEAN, description: "True if user explicitly said plain / no add-ons." },
+            },
+            required: ["itemName", "quantity"],
+          },
+        },
+      },
+      required: ["items"],
+    },
+  },
+  {
+    name: "resolveMenuCriteriaOrder",
+    description:
+      "Deterministic server catalog query ONLY for price-sorting / superlative orders (e.g. 'most expensive pizza with most expensive add-ons and double quantity', 'cheapest burger', 'sabse mehanga pizza'). NEVER call when the user names specific items like 'Farm House' or 'Paneer Tikka Pizza' — use openItemOptions/addToCart for named items!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        category: { type: Type.STRING, description: "Category slug/name (e.g. pizza, burgers, beverages)." },
+        itemSort: { type: Type.STRING, enum: ["most_expensive", "cheapest"] },
+        variantPreference: {
+          type: Type.STRING,
+          enum: ["most_expensive", "cheapest", "small", "medium", "large"],
+        },
+        requireAddOnsAvailable: { type: Type.BOOLEAN },
+        minAddOnCount: { type: Type.INTEGER },
+        addOnSelection: {
+          type: Type.OBJECT,
+          properties: {
+            mode: { type: Type.STRING, enum: ["most_expensive", "cheapest", "all", "named"] },
+            count: { type: Type.INTEGER },
+            names: { type: Type.ARRAY, items: { type: Type.STRING } },
+            quantity: { type: Type.INTEGER },
+          },
+          required: ["mode", "quantity"],
+        },
+        itemQuantity: { type: Type.INTEGER },
+        action: { type: Type.STRING, enum: ["recommend", "add_to_cart", "queue_customize"] },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "submitOrderToPOS",
+    description:
+      "Submits the confirmed order to FlashBill POS. ONLY call AFTER summary is shown and customer explicitly says YES.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        userConfirmed: {
+          type: Type.BOOLEAN,
+          description: "Must be true only after explicit user confirmation.",
+        },
+        idempotencyKey: {
+          type: Type.STRING,
+          description: "Unique confirmation token (min 8 chars) to prevent duplicate orders.",
+        },
+      },
       required: ["userConfirmed", "idempotencyKey"],
     },
   },
 ];
-
-export const MODEL_TOOLS = MASCOT_FUNCTION_DECLARATIONS.filter(tool => tool.name !== "submitOrderToPOS");
 
 export class GeminiChatError extends Error {
   readonly errorCode: MascotErrorCode;
@@ -220,9 +378,16 @@ export class GeminiChatError extends Error {
   }
 }
 
+export interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  cachedContentTokenCount?: number;
+  candidatesTokenCount?: number;
+}
+
 export interface LlmTurnResult {
   replyText: string;
   toolCalls: RawLlmToolCall[];
+  usageMetadata?: GeminiUsageMetadata;
 }
 
 export type LlmGenerateFn = (params: {
@@ -231,16 +396,25 @@ export type LlmGenerateFn = (params: {
   signal: AbortSignal;
 }) => Promise<LlmTurnResult>;
 
-function buildGeminiContents(request: MascotChatRequest): Content[] {
-  const cappedHistory = request.history.slice(-12);
+export const MAX_GEMINI_HISTORY_TURNS = 8;
+
+function buildGeminiContents(
+  request: MascotChatRequest,
+  dynamicContextText?: string
+): Content[] {
+  const cappedHistory = request.history.slice(-MAX_GEMINI_HISTORY_TURNS);
   const contents: Content[] = cappedHistory.map((turn) => ({
     role: turn.role === "assistant" ? "model" : "user",
     parts: [{ text: turn.text }],
   }));
 
+  const finalText = dynamicContextText
+    ? `${dynamicContextText}\n\nUSER_TRANSCRIPT:\n${request.transcript}`
+    : request.transcript;
+
   contents.push({
     role: "user",
-    parts: [{ text: request.transcript }],
+    parts: [{ text: finalText }],
   });
 
   return contents;
@@ -287,8 +461,8 @@ async function callGeminiFlash(params: {
     config: {
       systemInstruction: params.systemInstruction,
       temperature: 0.45,
-      maxOutputTokens: 280,
-      tools: [{ functionDeclarations: MODEL_TOOLS }],
+      maxOutputTokens: 900, // Headroom for multi-item & multi-tool JSON turns without truncation
+      tools: [{ functionDeclarations: MASCOT_FUNCTION_DECLARATIONS }],
       abortSignal: params.signal,
     },
   });
@@ -303,9 +477,32 @@ async function callGeminiFlash(params: {
           : {},
     }));
 
+  const rawUsage = response.usageMetadata;
+  const usageMetadata: GeminiUsageMetadata | undefined = rawUsage
+    ? {
+        ...(typeof rawUsage.promptTokenCount === "number"
+          ? { promptTokenCount: rawUsage.promptTokenCount }
+          : {}),
+        ...(typeof rawUsage.cachedContentTokenCount === "number"
+          ? { cachedContentTokenCount: rawUsage.cachedContentTokenCount }
+          : {}),
+        ...(typeof rawUsage.candidatesTokenCount === "number"
+          ? { candidatesTokenCount: rawUsage.candidatesTokenCount }
+          : {}),
+      }
+    : undefined;
+
+  // Extract text parts directly so @google/genai doesn't log noisy "non-text parts functionCall" warnings
+  const candidateParts = response.candidates?.[0]?.content?.parts ?? [];
+  const extractedText = candidateParts
+    .map((p) => (typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : ""))
+    .join("")
+    .trim();
+
   return {
-    replyText: (response.text ?? "").trim(),
+    replyText: extractedText,
     toolCalls: rawToolCalls,
+    ...(usageMetadata ? { usageMetadata } : {}),
   };
 }
 
@@ -358,33 +555,42 @@ export async function runMascotChatTurn(params: {
   menuContext: LiveMenuContext;
   currentState?: string;
   consecutiveEnglishTurns?: number;
+  workingMemory?: import("./workingMemory").SessionWorkingMemory;
   generateFn?: LlmGenerateFn;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
+  onUsage?: (usage: GeminiUsageMetadata) => void;
 }): Promise<MascotChatResponse> {
   const startedAt = Date.now();
   const { request, menuContext } = params;
   const timeoutMs = params.timeoutMs ?? GEMINI_TIMEOUT_MS;
-  const systemInstruction = buildSystemInstruction(
+
+  // Static-only systemInstruction enables Gemini automatic implicit prefix caching across turns & users!
+  const systemInstruction = buildStaticSystemInstruction(menuContext);
+  const dynamicContextText = buildDynamicTurnContext({
     menuContext,
-    request.customerContext,
-    request.cartSnapshot,
-    {
-      currentState: params.currentState,
-      consecutiveEnglishTurns: params.consecutiveEnglishTurns,
-    }
-  );
-  const contents = buildGeminiContents(request);
-  const memory = request.journey;
-  if (memory) {
-    const items = memory.references.map(id => menuContext.items.find(i => i.id === id)?.name).filter(Boolean);
-    // Keep remembered user input in the user role, never in system instructions.
-    contents[contents.length - 1].parts?.unshift({ text: JSON.stringify({
-      referencedMenuItems: items, pending: memory.pending, customerPreferences: memory.preferences,
-    }) });
-  }
+    customerContext: request.customerContext,
+    cartSnapshot: request.cartSnapshot,
+    customizationQueue: request.customizationQueue,
+    checkoutFlow: request.checkoutFlow,
+    currentState: params.currentState,
+    consecutiveEnglishTurns: params.consecutiveEnglishTurns,
+    workingMemory: params.workingMemory,
+  });
+  const contents = buildGeminiContents(request, dynamicContextText);
 
   const controller = new AbortController();
   let timedOut = false;
+  const onParentAbort = () => {
+    controller.abort(params.abortSignal?.reason ?? new Error("Client aborted turn"));
+  };
+  if (params.abortSignal) {
+    if (params.abortSignal.aborted) {
+      onParentAbort();
+    } else {
+      params.abortSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error(`Gemini chat timed out after ${timeoutMs}ms`));
@@ -422,6 +628,13 @@ export async function runMascotChatTurn(params: {
     throw mapGeminiError(error, timedOut || controller.signal.aborted);
   } finally {
     clearTimeout(timer);
+    if (params.abortSignal) {
+      params.abortSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  if (llmResult.usageMetadata && params.onUsage) {
+    params.onUsage(llmResult.usageMetadata);
   }
 
   const rehydratedToolCalls = rehydrateToolCallAliases(

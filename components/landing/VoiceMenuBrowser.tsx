@@ -289,24 +289,88 @@ export default function VoiceMenuBrowser({
       const ids = new Set(subCategories.map((c) => c.id));
       list = list.filter((i) => ids.has(i.categoryId));
     } else if (!filter.searchQuery) {
-      // Initial popular picks curated across Pizza, Momos, Burgers & Drinks!
+      // Curated popular picks across all 8 menu categories (15 items = 3 balanced rows on desktop).
+      // Any DB isBestSeller items also surface automatically, and unavailable slots fill dynamically
+      // by round-robin across real categories (note: menu-context omits imageUrl; DishImage handles photos).
+      const POPULAR_TARGET_COUNT = 15;
       const pinnedIds = [
         "d1768147-b8e5-4e45-8453-f94340a91770", // Afghani Malai Fried Momo (7pcs)
         "cc1309dc-90cf-47e5-8aae-014abb172fcd", // Farm House
         "13eeff4e-8f6c-436b-9cf2-afe7c61c7297", // Malai Paneer Makhani
+        "fd26e6de-4474-4bb5-a273-7802c3be8065", // Aloo Tikki Burger
+        "50c59c83-4857-4f43-a8ea-fbf27af7820b", // Peri Peri Cheesy Fries
+        "6705b183-de1f-4b22-8cd9-98c83573070f", // Kurkure Momos (7Pcs)
+        "43b6bb25-e107-426c-805b-c0ba18f5048c", // Peppy Paneer Pizza
+        "a0e0ef3e-d32b-492b-a277-d685f3294043", // Cheese Paneer Burger
+        "e57c69b2-645a-43dd-b35e-ddf51b2f3969", // Classic Stuffed Garlic Bread
+        "286651e2-760e-414b-a86c-442aa9b8c5d1", // Cold Coffee
+        "8327738f-c669-45dd-9d11-cd24ca1561d1", // Tandoori Paneer
+        "5af47490-1993-41fd-8541-6dfa7ca3eb74", // Oven White Sauce Pasta
+        "cf78f7e6-3a47-43f6-bc3e-7836cd771331", // Tandoori Paneer Wrap
+        "d4243205-ec79-4a99-8da1-ee504b4e7c69", // Virgin Mojito
+        "b6814a61-d97e-446d-bc08-58cf75285aec", // Chocolate Lava Cake
       ];
-      const pinned = pinnedIds
-        .map((id) => list.find((i) => i.id === id))
-        .filter((x): x is LiveMenuItem => Boolean(x));
-      const pinnedSet = new Set(pinned.map((i) => i.id));
-      const extras = list
-        .filter(
-          (i) =>
-            !pinnedSet.has(i.id) &&
-            (i.isBestSeller || (i.hasVariants && isValidImageUrl(i.imageUrl)))
-        )
-        .slice(0, 9);
-      return [...pinned, ...extras];
+      const isEligiblePopular = (i: LiveMenuItem) => {
+        const cat = (categoryNameById.get(i.categoryId) ?? "").toLowerCase();
+        const name = i.name.toLowerCase();
+        if (/offer|combo|meal|dip|no onion/i.test(cat)) return false;
+        if (/^(?:free\s|add\s+small)/i.test(name.trim())) return false;
+        return true;
+      };
+
+      const selected: LiveMenuItem[] = [];
+      const seenIds = new Set<string>();
+      const pushUnique = (item?: LiveMenuItem) => {
+        if (!item || seenIds.has(item.id) || selected.length >= POPULAR_TARGET_COUNT) return;
+        seenIds.add(item.id);
+        selected.push(item);
+      };
+
+      // 1. Hero + curated cross-category menu matches
+      for (const id of pinnedIds) {
+        pushUnique(list.find((i) => i.id === id));
+      }
+
+      // 2. Any live DB bestsellers not already included
+      for (const item of list) {
+        if (item.isBestSeller && isEligiblePopular(item)) pushUnique(item);
+      }
+
+      // 3. Round-robin fallback across top categories so grid stays full if any curated item is unavailable
+      if (selected.length < POPULAR_TARGET_COUNT) {
+        const pools = TOP_CATEGORY_GROUPS.map((g) =>
+          list
+            .filter(
+              (i) =>
+                !seenIds.has(i.id) &&
+                isEligiblePopular(i) &&
+                g.match.test(categoryNameById.get(i.categoryId) ?? "")
+            )
+            .sort((a, b) => Number(b.hasVariants) - Number(a.hasVariants))
+        );
+        let round = 0;
+        while (selected.length < POPULAR_TARGET_COUNT && round < 10) {
+          let addedThisRound = false;
+          for (const pool of pools) {
+            if (pool[round]) {
+              pushUnique(pool[round]);
+              addedThisRound = true;
+            }
+          }
+          if (!addedThisRound) break;
+          round += 1;
+        }
+      }
+
+      // Apply optional veg / maxPrice filters even on Popular Picks
+      let popularList = selected;
+      if (typeof filter.isVeg === "boolean") {
+        popularList = popularList.filter((i) => i.isVeg === filter.isVeg);
+      }
+      if (typeof filter.maxPrice === "number" && filter.maxPrice > 0) {
+        popularList = popularList.filter((i) => i.displayPrice <= filter.maxPrice!);
+      }
+      return popularList;
     }
 
     if (filter.searchQuery?.trim()) {

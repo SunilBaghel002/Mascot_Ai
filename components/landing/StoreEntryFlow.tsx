@@ -25,7 +25,7 @@ export default function StoreEntryFlow({
   const setHomeMode = useEntryStore((s) => s.setHomeMode);
   const hydrateHomeMode = useEntryStore((s) => s.hydrateHomeMode);
 
-  const hydrateMascotSession = useMascotStore((s) => s.hydrateSession);
+  const hydrateMascotSession = useMascotStore((s) => s.hydrateSessionFromStorage);
 
   useEffect(() => {
     hydrateMascotSession();

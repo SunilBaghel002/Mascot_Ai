@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { MASCOT_MOOD_INDEX } from "@/types/mascot";
 import {
   AddToCartArgsSchema,
+  ClearCartArgsSchema,
   FilterMenuArgsSchema,
   MascotChatRequestSchema,
   MascotChatResponseSchema,
@@ -10,10 +11,14 @@ import {
   MascotOrderTypeSchema,
   MascotSttResponseSchema,
   MascotToolCallSchema,
+  ModifyCartItemAddOnsArgsSchema,
   OpenItemOptionsArgsSchema,
+  OrderMultipleItemsArgsSchema,
   RemoveFromCartArgsSchema,
+  ReplaceCartItemArgsSchema,
   RequestDeliveryLocationArgsSchema,
   RequestOrderConfirmationArgsSchema,
+  ResolveMenuCriteriaOrderArgsSchema,
   SetCustomerInfoArgsSchema,
   SetOrderTypeArgsSchema,
   ShowOrderSummaryArgsSchema,
@@ -49,7 +54,7 @@ const EXPECTED_ERROR_CODES = [
 
 const EXPECTED_ORDER_TYPES = ["DINE_IN", "PICKUP", "DELIVERY"] as const;
 
-// Exact 11 tools in types/mascot.ts (the 10 core PRD tools + requestDeliveryLocation)
+// Exact 16 tools in types/mascot.ts
 const EXPECTED_TOOL_NAMES = [
   "filterMenu",
   "openItemOptions",
@@ -57,10 +62,15 @@ const EXPECTED_TOOL_NAMES = [
   "updateCartItem",
   "removeFromCart",
   "setOrderType",
+  "clearCart",
   "showOrderSummary",
   "setCustomerInfo",
   "requestDeliveryLocation",
   "requestOrderConfirmation",
+  "modifyCartItemAddOns",
+  "replaceCartItem",
+  "orderMultipleItems",
+  "resolveMenuCriteriaOrder",
   "submitOrderToPOS",
 ] as const;
 
@@ -115,14 +125,49 @@ export function runContractAudit(): { passed: boolean; checks: string[] } {
   assert.equal(UpdateCartItemArgsSchema.safeParse({ cartItemId: "c1", quantity: 2 }).success, true);
   assert.equal(RemoveFromCartArgsSchema.safeParse({ cartItemId: "c1" }).success, true);
   assert.equal(SetOrderTypeArgsSchema.safeParse({ orderType: "DELIVERY" }).success, true);
+  assert.equal(ClearCartArgsSchema.safeParse({ reason: "empty" }).success, true);
   assert.equal(ShowOrderSummaryArgsSchema.safeParse({}).success, true);
   assert.equal(SetCustomerInfoArgsSchema.safeParse({ name: "Rahul", phone: "9876543210", orderType: "PICKUP" }).success, true);
   assert.equal(SetCustomerInfoArgsSchema.safeParse({ phone: "12345" }).success, false);
   assert.equal(RequestDeliveryLocationArgsSchema.safeParse({}).success, true);
   assert.equal(RequestOrderConfirmationArgsSchema.safeParse({ summaryReadBack: true }).success, true);
+  assert.equal(
+    ModifyCartItemAddOnsArgsSchema.safeParse({
+      cartItemId: "c1",
+      operations: [{ action: "remove", addOnId: "a1", name: "Olives", price: 30, quantity: 1 }],
+    }).success,
+    true
+  );
+  assert.equal(
+    ReplaceCartItemArgsSchema.safeParse({
+      oldCartItemId: "c-old",
+      newMenuItemId: "m-new",
+      newQuantity: 1,
+    }).success,
+    true
+  );
+  assert.equal(
+    OrderMultipleItemsArgsSchema.safeParse({
+      items: [
+        { itemName: "plain blend pizza", quantity: 1 },
+        { itemName: "Sweet Corn", quantity: 1 },
+      ],
+    }).success,
+    true
+  );
+  assert.equal(
+    ResolveMenuCriteriaOrderArgsSchema.safeParse({
+      category: "pizza",
+      itemSort: "most_expensive",
+      variantPreference: "most_expensive",
+      addOnSelection: { mode: "most_expensive", count: 2, quantity: 2 },
+      action: "add_to_cart",
+    }).success,
+    true
+  );
   assert.equal(SubmitOrderToPOSArgsSchema.safeParse({ userConfirmed: true, idempotencyKey: "abc12345" }).success, true);
   assert.equal(SubmitOrderToPOSArgsSchema.safeParse({ userConfirmed: false, idempotencyKey: "abc12345" }).success, false);
-  checks.push("All 11 tool argument Zod schemas validated verbatim");
+  checks.push("All 16 tool argument Zod schemas validated verbatim");
 
   // 6. MascotChatRequest shape & history cap = 12
   const validReq = {

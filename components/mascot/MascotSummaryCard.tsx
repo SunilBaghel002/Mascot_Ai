@@ -2,11 +2,24 @@
 
 import { cartBill } from "@/lib/cartBill";
 import { CheckCircle2, ShoppingBag, Trash2 } from "lucide-react";
-import type { MascotCartItemSnapshot, MascotOrderType } from "@/types/mascot";
+import type {
+  MascotCartItemSnapshot,
+  MascotOrderType,
+  MascotPaymentMethod,
+} from "@/types/mascot";
+
+const PAYMENT_BADGE_LABELS: Record<MascotPaymentMethod, string> = {
+  COUNTER_CASH_OR_UPI: "Pay at Counter (Dine-In)",
+  COD: "Cash on Delivery",
+  UPI_ON_DELIVERY: "UPI on Delivery",
+  PICKUP_PAY_AT_COUNTER: "Pay at Counter on Pickup",
+  PICKUP_PAY_NOW_UPI_NUMBER: "Advance UPI / Number",
+};
 
 interface MascotSummaryCardProps {
   items: MascotCartItemSnapshot[];
   orderType?: MascotOrderType;
+  paymentMethod?: MascotPaymentMethod | string | null;
   deliveryFee?: number;
   isDryRun?: boolean;
   isSubmitting?: boolean;
@@ -18,6 +31,7 @@ interface MascotSummaryCardProps {
 export default function MascotSummaryCard({
   items,
   orderType = "DINE_IN",
+  paymentMethod = null,
   deliveryFee = 0,
   isDryRun = true,
   isSubmitting = false,
@@ -52,7 +66,13 @@ export default function MascotSummaryCard({
           </h4>
         </div>
         <span className="px-2 py-0.5 rounded-full bg-warm-100 border border-warm-200 text-[10px] font-bold text-warm-700">
-          Pay at Counter / COD
+          {paymentMethod && paymentMethod in PAYMENT_BADGE_LABELS
+            ? PAYMENT_BADGE_LABELS[paymentMethod as MascotPaymentMethod]
+            : orderType === "DELIVERY"
+              ? "Cash / UPI on Delivery"
+              : orderType === "PICKUP"
+                ? "Pickup Payment"
+                : "Pay at Counter (Dine-In)"}
         </span>
       </div>
 
@@ -77,7 +97,16 @@ export default function MascotSummaryCard({
               )}
               {item.addOns.length > 0 && (
                 <p className="text-[10px] text-warm-600">
-                  + {item.addOns.map((a) => `${a.quantity > 1 ? `${a.quantity}x ` : ""}${a.name}`).join(", ")}
+                  +{" "}
+                  {item.addOns
+                    .map((a) => {
+                      const q = Math.max(1, a.quantity || 1);
+                      const line = Math.round(a.price * q * 100) / 100;
+                      if (q === 2) return `Double ${a.name} ×2 (₹${line})`;
+                      if (q > 2) return `${a.name} ×${q} (₹${line})`;
+                      return `${a.name} (₹${line})`;
+                    })
+                    .join(", ")}
                 </p>
               )}
             </div>
@@ -87,9 +116,9 @@ export default function MascotSummaryCard({
                 <button
                   type="button"
                   aria-label={`Remove ${item.name}`}
-                  disabled={confirmDisabled || isSubmitting}
+                  disabled={isSubmitting}
                   onClick={() => onRemoveItem(item.cartItemId)}
-                  className="p-1 rounded-lg hover:bg-warm-100 text-warm-400 hover:text-nonveg cursor-pointer transition-colors"
+                  className="p-1 rounded-lg hover:bg-warm-100 text-warm-400 hover:text-nonveg cursor-pointer transition-colors disabled:opacity-40"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -111,7 +140,9 @@ export default function MascotSummaryCard({
         {orderType === "DELIVERY" && (
           <div className="flex justify-between text-warm-600">
             <span>Delivery Fee</span>
-            <span className="font-mono">{effectiveDelivery === 0 ? "FREE" : `₹${effectiveDelivery}`}</span>
+            <span className="font-mono">
+              {effectiveDelivery === 0 ? "FREE" : `₹${effectiveDelivery}`}
+            </span>
           </div>
         )}
         <div className="flex justify-between items-baseline pt-2 border-t border-warm-200">

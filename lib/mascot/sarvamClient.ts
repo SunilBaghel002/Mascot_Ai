@@ -4,6 +4,7 @@ import {
   SarvamAITimeoutError,
   type SarvamAI,
 } from "sarvamai";
+import { getKeepAliveFetch } from "./httpPool";
 import { getLiveMenuContext } from "./menuContext";
 import type { MascotErrorCode, MascotQuickChip } from "@/types/mascot";
 
@@ -207,6 +208,80 @@ export interface TranscribeAudioInput {
   apiKey?: string;
 }
 
+/**
+ * Deterministic STT hallucination / decoder-loop detector.
+ * Catches silent-clip prompt regurgitation, numbered menu dumps, combo "+" dumps,
+ * and impossible words-per-second bursts while keeping real multi-item orders intact.
+ */
+export function detectSttHallucination(
+  transcript: string,
+  durationMs?: number
+): { isHallucination: boolean; reason?: string } {
+  const clean = (transcript ?? "").trim();
+  if (!clean) return { isHallucination: false };
+
+  // 1. Menu-Combo Plus-Sign Dump Check (>= 3 literal " + " separators)
+  const plusMatches = clean.match(/\s\+\s/g);
+  if (plusMatches && plusMatches.length >= 3) {
+    return { isHallucination: true, reason: "MENU_COMBO_PLUS_DUMP" };
+  }
+
+  // 2. Sequential Numbered List Dump Detection (>= 4 incrementing list numbers)
+  const listNumbers: number[] = [];
+  const numMarkerRegex = /(?:^|[\s,.;])(\d{1,3})\s+[A-Za-z\u0900-\u097F]/g;
+  let numMatch: RegExpExecArray | null;
+  while ((numMatch = numMarkerRegex.exec(clean)) !== null) {
+    const val = Number(numMatch[1]);
+    if (Number.isFinite(val)) listNumbers.push(val);
+  }
+  if (listNumbers.length >= 4) {
+    let ascendingRun = 1;
+    let maxAscending = 1;
+    for (let i = 1; i < listNumbers.length; i++) {
+      if (listNumbers[i]! > listNumbers[i - 1]!) {
+        ascendingRun += 1;
+        if (ascendingRun > maxAscending) maxAscending = ascendingRun;
+      } else if (listNumbers[i]! < listNumbers[i - 1]!) {
+        ascendingRun = 1;
+      }
+    }
+    if (maxAscending >= 4) {
+      return { isHallucination: true, reason: "SEQUENTIAL_LIST_DUMP" };
+    }
+  }
+
+  // 3. Repetitive Phrase / Loop Detection (any normalized 2-4 word n-gram repeated >= 3 times)
+  const words = clean
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  for (const n of [2, 3, 4]) {
+    if (words.length < n * 3) continue;
+    const counts = new Map<string, number>();
+    for (let i = 0; i <= words.length - n; i++) {
+      const gram = words.slice(i, i + n).join(" ");
+      // Ignore pure numeric repeated pairs like "1 1 1"
+      if (/^[\d\s]+$/.test(gram)) continue;
+      const next = (counts.get(gram) ?? 0) + 1;
+      counts.set(gram, next);
+      if (next >= 3) {
+        return { isHallucination: true, reason: "REPETITIVE_LOOP" };
+      }
+    }
+  }
+
+  // 4. Impossible Speech Rate Check (wordCount >= 18 and wordsPerSecond > 6.0)
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    const wordsPerSecond = words.length / (durationMs / 1000);
+    if (words.length >= 18 && wordsPerSecond > 6.0) {
+      return { isHallucination: true, reason: "IMPOSSIBLE_SPEECH_RATE" };
+    }
+  }
+
+  return { isHallucination: false };
+}
+
 export const DEFAULT_MIN_STT_CONFIDENCE = 0.45;
 const NOISE_FILLER_REGEX = /^(?:uh+|um+|er+|ah+|hmm+|m+h*m+|ha+h+)$/i;
 const ORDER_INTENT_VERB_REGEX =
@@ -291,7 +366,10 @@ export function getSingletonSarvamClient(
   ) {
     return globalForSarvam.__mascotSarvamClient.client;
   }
-  const client = new SarvamAIClient({ apiSubscriptionKey: resolvedKey });
+  const client = new SarvamAIClient({
+    apiSubscriptionKey: resolvedKey,
+    fetch: getKeepAliveFetch(),
+  });
   globalForSarvam.__mascotSarvamClient = { apiKey: resolvedKey, client };
   return client;
 }
@@ -473,14 +551,13 @@ export async function transcribeAudio(
     type: input.format.mimeType,
   });
 
+  // FIX 1: Do NOT send menu item lists / keyterms as decoder prompt to Sarvam saaras:v4.
+  // Passing large DB menu lists causes classic prompt-regurgitation loops on silence/noise clips!
   const requestPayload: SarvamAI.SpeechToTextTranscriptionRequest = {
     file: audioFile,
     model,
     mode,
     language_code: languageCode,
-    ...(model === "saaras:v4" && input.keyterms && input.keyterms.length > 0
-      ? { keyterms: input.keyterms.slice(0, MAX_KEYTERMS) }
-      : {}),
   };
 
   try {
@@ -710,7 +787,7 @@ export async function synthesizeSpeech(
   }, timeoutMs);
 
   try {
-    // Verified live against bulbul:v4-flash: pitch=0 and speech_sample_rate=16000 with mp3 are accepted (HTTP 200).
+    // Verified live against bulbul:v4-flash: pitch=0, loudness=1.5, and speech_sample_rate=16000 with mp3 are accepted (HTTP 200).
     const ttsReq = {
       text: input.text,
       language_code: "hi-IN" as const,
@@ -718,6 +795,7 @@ export async function synthesizeSpeech(
       speaker: speaker as SarvamAI.TextToSpeechSpeaker,
       pitch,
       pace,
+      loudness: 1.5,
       speech_sample_rate: sampleRate,
       output_audio_codec: codec,
     };

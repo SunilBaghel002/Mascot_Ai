@@ -30,48 +30,67 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
   } = options;
 
   const [mouthOpen, setMouthOpen] = useState(0);
-  const [viseme, setViseme] = useState<MascotViseme>("rest");
-  const [jawScale, setJawScale] = useState(1);
+  const [viseme, setVisemeRaw] = useState<MascotViseme>("rest");
+  const [jawScale, setJawScale] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const sourceMapRef = useRef<WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>>(new WeakMap());
   const rafRef = useRef<number | null>(null);
-  const currentRef = useRef(0);
-  const simTimerRef = useRef<number | null>(null);
   const textRafRef = useRef<number | null>(null);
-  const lastVisemeRef = useRef<MascotViseme>("rest");
-  const lastJawRef = useRef(1);
+  const currentRef = useRef(0);
+  const visemeRef = useRef<MascotViseme>("rest");
+  const jawRef = useRef(0);
+  const simTimerRef = useRef<number | null>(null);
+  const decodeTokenRef = useRef(0);
 
-  const setVisemeState = useCallback((nextV: MascotViseme, nextJaw: number) => {
-    const roundedJaw = Math.round(nextJaw * 20) / 20;
-    if (lastVisemeRef.current !== nextV) {
-      lastVisemeRef.current = nextV;
-      setViseme(nextV);
+  const setVisemeState = useCallback((nextViseme: MascotViseme, nextJaw: number) => {
+    const roundedJaw = Math.round(nextJaw * 100) / 100;
+    if (visemeRef.current !== nextViseme) {
+      visemeRef.current = nextViseme;
+      setVisemeRaw(nextViseme);
     }
-    if (lastJawRef.current !== roundedJaw) {
-      lastJawRef.current = roundedJaw;
+    if (Math.abs(jawRef.current - roundedJaw) >= 0.02) {
+      jawRef.current = roundedJaw;
       setJawScale(roundedJaw);
     }
   }, []);
 
+  const setViseme = useCallback(
+    (nextViseme: MascotViseme) => {
+      const defaultJaw =
+        nextViseme === "rest"
+          ? 0
+          : nextViseme === "closed"
+            ? 0.08
+            : nextViseme === "fv"
+              ? 0.35
+              : nextViseme === "ee"
+                ? 0.65
+                : nextViseme === "oo"
+                  ? 0.78
+                  : 1;
+      setVisemeState(nextViseme, defaultJaw);
+    },
+    [setVisemeState]
+  );
+
   const stopLoop = useCallback(() => {
+    decodeTokenRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
-    }
-    if (simTimerRef.current !== null) {
-      window.clearInterval(simTimerRef.current);
-      simTimerRef.current = null;
     }
     if (textRafRef.current !== null) {
       cancelAnimationFrame(textRafRef.current);
       textRafRef.current = null;
     }
+    if (simTimerRef.current !== null) {
+      window.clearInterval(simTimerRef.current);
+      simTimerRef.current = null;
+    }
     currentRef.current = 0;
     setMouthOpen(0);
-    setVisemeState("rest", 1);
+    setVisemeState("rest", 0);
     setIsPlaying(false);
   }, [setVisemeState]);
 
@@ -85,7 +104,7 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
 
-    if (!audioCtxRef.current) {
+    if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
       audioCtxRef.current = new AudioCtx();
     }
     if (audioCtxRef.current.state === "suspended") {
@@ -99,58 +118,35 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
   }, []);
 
   /**
-   * Attach an HTMLAudioElement and drive both `mouthOpen` (0..100 RMS) AND
-   * text-synchronized `viseme` / `jawScale` when `speechText` is provided.
+   * Non-destructive syllable animation tied strictly to an HTMLAudioElement's
+   * playback state (never calls createMediaElementSource, so native audio
+   * output can never be silenced by a closed/suspended AudioContext or Strict Mode).
    */
-  const attachAudioElement = useCallback(
-    async (audioEl: HTMLAudioElement, speechText?: string) => {
-      const ctx = await unlockAudioContext();
-      if (!ctx || ctx.state !== "running") return;
-
-      if (!analyserRef.current) {
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.65;
-        analyser.connect(ctx.destination);
-        analyserRef.current = analyser;
-      }
-
-      const analyser = analyserRef.current;
-      let source = sourceMapRef.current.get(audioEl);
-      if (!source) {
-        source = ctx.createMediaElementSource(audioEl);
-        source.connect(analyser);
-        sourceMapRef.current.set(audioEl, source);
-      }
-
+  const runFallbackPulseLoop = useCallback(
+    (audioEl: HTMLAudioElement, token: number, speechText?: string) => {
+      const startedAt = Date.now();
       const cleanText = speechText?.trim() ?? "";
       let timelineDurMs = cleanText ? estimateSpeechDurationMs(cleanText) : 0;
-      let timeline: VisemeKeyframe[] = cleanText ? buildVisemeTimeline(cleanText, timelineDurMs) : [];
-
-      const data = new Uint8Array(analyser.fftSize);
+      let timeline: VisemeKeyframe[] = cleanText
+        ? buildVisemeTimeline(cleanText, timelineDurMs)
+        : [];
       setIsPlaying(true);
 
       const tick = () => {
-        if (audioEl.paused || audioEl.ended) {
-          stopLoop();
+        if (decodeTokenRef.current !== token || audioEl.paused || audioEl.ended) {
+          if (decodeTokenRef.current === token) stopLoop();
           return;
         }
-        analyser.getByteTimeDomainData(data);
-        let sumSq = 0;
-        for (let i = 0; i < data.length; i++) {
-          const normalized = (data[i] - 128) / 128;
-          sumSq += normalized * normalized;
-        }
-        const rms = Math.sqrt(sumSq / data.length);
-        const target =
-          rms < noiseFloor ? 0 : Math.min(100, Math.round((rms - noiseFloor) * gain));
+        const elapsed = Date.now() - startedAt;
+        const wave = Math.sin(elapsed / 90) * 0.5 + 0.5;
+        const burst = Math.sin(elapsed / 250) > -0.3 ? 1 : 0.14;
+        const target = Math.min(100, Math.round(wave * burst * 88));
         const factor = target > currentRef.current ? attack : release;
         const next = currentRef.current + (target - currentRef.current) * factor;
         currentRef.current = next < 1 ? 0 : next;
         const nextMouth = Math.round(currentRef.current);
         setMouthOpen(nextMouth);
 
-        // Rebuild timeline once real audio duration resolves so sync locks syllable-for-syllable!
         if (cleanText && Number.isFinite(audioEl.duration) && audioEl.duration > 0.25) {
           const exactDurMs = Math.round(audioEl.duration * 1000);
           if (Math.abs(exactDurMs - timelineDurMs) > 120) {
@@ -158,7 +154,6 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
             timeline = buildVisemeTimeline(cleanText, exactDurMs);
           }
         }
-
         if (timeline.length > 0) {
           const sampled = sampleVisemeAt(timeline, audioEl.currentTime * 1000, nextMouth);
           setVisemeState(sampled.viseme, sampled.jawScale);
@@ -169,23 +164,178 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
 
         rafRef.current = requestAnimationFrame(tick);
       };
-
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       rafRef.current = requestAnimationFrame(tick);
     },
-    [attack, gain, noiseFloor, release, setVisemeState, stopLoop, unlockAudioContext]
+    [attack, release, setVisemeState, stopLoop]
+  );
+
+  /**
+   * Drives mouthOpen (0..100) AND text-synchronized viseme/jawScale from a decoded
+   * PCM RMS envelope synced to audioEl.currentTime. NEVER calls createMediaElementSource.
+   */
+  const attachAudioBlob = useCallback(
+    async (audioEl: HTMLAudioElement, blob: Blob, speechText?: string) => {
+      stopLoop();
+      const token = decodeTokenRef.current;
+      // Start smooth fallback immediately so lip-sync begins with zero delay
+      runFallbackPulseLoop(audioEl, token, speechText);
+
+      try {
+        const ctx = await unlockAudioContext();
+        if (!ctx || decodeTokenRef.current !== token || audioEl.paused || audioEl.ended) {
+          return;
+        }
+        const arrayBuffer = await blob.arrayBuffer();
+        const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+        if (decodeTokenRef.current !== token || audioEl.paused || audioEl.ended) {
+          return;
+        }
+
+        const cleanText = speechText?.trim() ?? "";
+        const exactDurMs = Math.max(200, Math.round(audioBuffer.duration * 1000));
+        const timeline: VisemeKeyframe[] = cleanText
+          ? buildVisemeTimeline(cleanText, exactDurMs)
+          : [];
+
+        // Precompute 25ms RMS envelope frames from channel 0
+        const samples = audioBuffer.getChannelData(0);
+        const frameSize = Math.max(1, Math.floor(audioBuffer.sampleRate * 0.025));
+        const frameCount = Math.ceil(samples.length / frameSize);
+        const envelope = new Float32Array(frameCount);
+        for (let f = 0; f < frameCount; f++) {
+          const start = f * frameSize;
+          const end = Math.min(samples.length, start + frameSize);
+          let sumSq = 0;
+          for (let i = start; i < end; i++) {
+            const s = samples[i]!;
+            sumSq += s * s;
+          }
+          envelope[f] = Math.sqrt(sumSq / Math.max(1, end - start));
+        }
+
+        const tick = () => {
+          if (decodeTokenRef.current !== token || audioEl.paused || audioEl.ended) {
+            if (decodeTokenRef.current === token) stopLoop();
+            return;
+          }
+          const idx = Math.min(
+            frameCount - 1,
+            Math.max(0, Math.floor((audioEl.currentTime * audioBuffer.sampleRate) / frameSize))
+          );
+          const rms = envelope[idx] ?? 0;
+          const target =
+            rms < noiseFloor ? 0 : Math.min(100, Math.round((rms - noiseFloor) * gain));
+          const factor = target > currentRef.current ? attack : release;
+          const next = currentRef.current + (target - currentRef.current) * factor;
+          currentRef.current = next < 1 ? 0 : next;
+          const nextMouth = Math.round(currentRef.current);
+          setMouthOpen(nextMouth);
+
+          if (timeline.length > 0) {
+            const sampled = sampleVisemeAt(timeline, audioEl.currentTime * 1000, nextMouth);
+            setVisemeState(sampled.viseme, sampled.jawScale);
+          } else {
+            const fallback = visemeFromMouthOpen(nextMouth);
+            setVisemeState(fallback.viseme, fallback.jawScale);
+          }
+
+          rafRef.current = requestAnimationFrame(tick);
+        };
+
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = requestAnimationFrame(tick);
+      } catch {
+        // Keep fallback syllable animation running; native <audio> playback is untouched.
+      }
+    },
+    [attack, gain, noiseFloor, release, runFallbackPulseLoop, setVisemeState, stopLoop, unlockAudioContext]
+  );
+
+  /**
+   * Drives mouthOpen (0..100) AND text-synchronized viseme/jawScale directly from
+   * a Web Audio AnalyserNode during AudioBufferSourceNode playback.
+   */
+  const startAnalyserLipSync = useCallback(
+    (
+      analyser: AnalyserNode,
+      durationMs: number,
+      speechText?: string,
+      isStillPlaying?: () => boolean
+    ) => {
+      stopLoop();
+      const token = decodeTokenRef.current;
+      const cleanText = speechText?.trim() ?? "";
+      const safeDurMs = Math.max(200, Math.round(durationMs));
+      const timeline: VisemeKeyframe[] = cleanText
+        ? buildVisemeTimeline(cleanText, safeDurMs)
+        : [];
+      const data = new Uint8Array(analyser.fftSize);
+      const startedAt = performance.now();
+      setIsPlaying(true);
+
+      const tick = (now: number) => {
+        if (decodeTokenRef.current !== token) return;
+        const elapsed = now - startedAt;
+        if (elapsed >= safeDurMs + 150 || (isStillPlaying && !isStillPlaying())) {
+          stopLoop();
+          return;
+        }
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i]! - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const target =
+          rms < noiseFloor ? 0 : Math.min(100, Math.round((rms - noiseFloor) * gain));
+        const factor = target > currentRef.current ? attack : release;
+        const next = currentRef.current + (target - currentRef.current) * factor;
+        currentRef.current = next < 1 ? 0 : next;
+        const nextMouth = Math.round(currentRef.current);
+        setMouthOpen(nextMouth);
+
+        if (timeline.length > 0) {
+          const sampled = sampleVisemeAt(timeline, elapsed, nextMouth);
+          setVisemeState(sampled.viseme, sampled.jawScale);
+        } else {
+          const fallback = visemeFromMouthOpen(nextMouth);
+          setVisemeState(fallback.viseme, fallback.jawScale);
+        }
+
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
+      rafRef.current = requestAnimationFrame(tick);
+    },
+    [attack, gain, noiseFloor, release, setVisemeState, stopLoop]
+  );
+
+  /**
+   * Backward-compatible non-destructive attachment for an HTMLAudioElement.
+   * Deliberately avoids createMediaElementSource so native audio playback can never break.
+   */
+  const attachAudioElement = useCallback(
+    async (audioEl: HTMLAudioElement, speechText?: string) => {
+      stopLoop();
+      const token = decodeTokenRef.current;
+      runFallbackPulseLoop(audioEl, token, speechText);
+    },
+    [runFallbackPulseLoop, stopLoop]
   );
 
   /**
    * Drives exact Hindi/Hinglish/English text-synchronized lip-sync with NO audio file required
-   * (used for /mascot-preview QA across all 9 moods and graceful fallback previews).
+   * (used for /mascot-preview QA and browser speechSynthesis 402 fallback).
    */
   const startTextLipSync = useCallback(
     (text: string, durationMs?: number) => {
       stopLoop();
       const clean = text.trim();
       if (!clean) return;
-      const totalMs = durationMs && durationMs > 200 ? durationMs : estimateSpeechDurationMs(clean);
+      const totalMs =
+        durationMs && durationMs > 200 ? durationMs : estimateSpeechDurationMs(clean);
       const timeline = buildVisemeTimeline(clean, totalMs);
       if (timeline.length === 0) return;
 
@@ -267,7 +417,9 @@ export function useAudioLipSync(options: UseAudioLipSyncOptions = {}) {
     jawScale,
     isPlaying,
     unlockAudioContext,
+    attachAudioBlob,
     attachAudioElement,
+    startAnalyserLipSync,
     startTextLipSync,
     startSimulatedSpeech,
     stopLipSync: stopLoop,

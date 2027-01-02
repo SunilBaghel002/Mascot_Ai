@@ -1,4 +1,10 @@
 import {
+  computeCartHash,
+  consumeConfirmationToken,
+  generateMockOrderNumber,
+  isMascotDryRun,
+} from "./guards";
+import {
   getAddOnsForVariant,
   normalizeVariantToken,
   type LiveMenuContext,
@@ -10,15 +16,10 @@ import {
   normalizeHindiPhoneNumber,
 } from "./normalizer";
 import { INDIAN_MOBILE_REGEX, type ConversationState } from "./schemas";
-import {
-  isContradictoryExtraRequest,
-  isExtraQuantityEdit,
-  isExtraRemoval,
-} from "./extraIntent";
-import { isAmbiguousRemovalPronoun, isExplicitWholeItemRemoval } from "./semanticIntent";
 import synonyms from "./synonyms.json";
 import {
   findLiveAddOn,
+  hasExplicitConfirmIntent,
   isAvailabilityQuestion,
 } from "./toolValidator";
 import type {
@@ -40,8 +41,7 @@ export interface SessionMachineRecord {
   activeItemName?: string;
   pendingAddOnNames?: string[];
   preferredPayment?: PreferredPaymentMethod;
-  pendingCheckout?: boolean;
-  checkoutQuote?: string;
+  lastOrderNumber?: string;
   updatedAt: number;
 }
 
@@ -55,12 +55,12 @@ export const ALLOWED_TRANSITIONS: Record<
 > = {
   GREETING: [
     "GREETING",
-    "FINAL_SUMMARY",
     "BROWSING",
     "ITEM_CUSTOMIZATION",
     "CART_UPDATED",
     "CHECKOUT_TYPE",
     "COLLECT_CUSTOMER_INFO", // User states "Dine in" / "Pickup" / "Delivery" on turn 1
+    "FINAL_SUMMARY", // Pre-populated cart + details requesting summary directly
   ],
   BROWSING: [
     "BROWSING",
@@ -112,7 +112,6 @@ export const ALLOWED_TRANSITIONS: Record<
   ORDER_SUBMITTED: [
     "ORDER_SUBMITTED",
     "GREETING",
-    "FINAL_SUMMARY",
     "BROWSING",
     "ITEM_CUSTOMIZATION",
     "CART_UPDATED",
@@ -161,6 +160,48 @@ function getPaymentVenueHindi(
   return "काउंटर या डिलीवरी पर";
 }
 
+function buildPaymentAskHindi(
+  orderType: MascotChatRequest["customerContext"]["orderType"]
+): string {
+  if (orderType === "DELIVERY") {
+    return "वेबसाइट पर अभी ऑनलाइन पेमेंट नहीं है — डिलीवरी के समय आप Cash on Delivery देंगे या UPI?";
+  }
+  if (orderType === "DINE_IN" || orderType === "PICKUP") {
+    return "वेबसाइट पर अभी ऑनलाइन पेमेंट नहीं है — काउंटर पर आप Cash देंगे या UPI?";
+  }
+  return "वेबसाइट पर अभी ऑनलाइन पेमेंट नहीं है — ऑर्डर के समय आप Cash देंगे या UPI?";
+}
+
+function buildPaymentChoiceChips(
+  hasPhone: boolean,
+  orderType: MascotChatRequest["customerContext"]["orderType"]
+): MascotQuickChip[] {
+  const cashLabel =
+    orderType === "DELIVERY"
+      ? "💵 Cash on Delivery"
+      : orderType === "DINE_IN" || orderType === "PICKUP"
+        ? "💵 Cash (Counter)"
+        : "💵 Cash";
+  const upiLabel =
+    orderType === "DELIVERY"
+      ? "📱 UPI on Delivery"
+      : orderType === "DINE_IN" || orderType === "PICKUP"
+        ? "📱 UPI (Counter)"
+        : "📱 UPI";
+
+  return hasPhone
+    ? [
+        { id: "sm-pay-cash", label: cashLabel, value: "Cash se pay karunga" },
+        { id: "sm-pay-upi", label: upiLabel, value: "UPI se pay karunga" },
+        { id: "sm-pay-edit", label: "✏️ Number Edit Karo", value: "Number galat hai" },
+      ]
+    : [
+        { id: "sm-pay-cash", label: cashLabel, value: "Cash se pay karunga" },
+        { id: "sm-pay-upi", label: upiLabel, value: "UPI se pay karunga" },
+        { id: "sm-pay-more", label: "➕ Aur Item Add Karo", value: "Aur item add karo" },
+      ];
+}
+
 function formatLiveCategoryNames(menuContext: LiveMenuContext | undefined): string {
   const names = (menuContext?.categories ?? []).map((c) => c.name).filter(Boolean);
   if (names.length === 0) return "हमारे लाइव मेनू";
@@ -193,7 +234,9 @@ export function isTransitionAllowed(
 
 export function getSessionMachineState(sessionId: string): SessionMachineRecord {
   const now = Date.now();
-  pruneStaleSessions(now);
+  if (sessionStateStore.size > 500) {
+    pruneStaleSessions(now);
+  }
 
   const existing = sessionStateStore.get(sessionId);
   if (existing) {
@@ -580,7 +623,7 @@ export function evaluateStateTransition(
     menuContext,
   } = input;
   const { transcript, cartSnapshot, customerContext } = request;
-  let toolCalls: MascotToolCall[] = input.response.toolCalls.filter((t) => t.name !== "submitOrderToPOS");
+  let toolCalls: MascotToolCall[] = [...input.response.toolCalls];
   let replyTextHindi = input.response.replyTextHindi;
   let displayText = input.response.displayText;
   let moodOverride: MascotMood | undefined;
@@ -834,7 +877,7 @@ export function evaluateStateTransition(
   // ── Rule 0A-Pre: In-Place Add-On Upgrade on Existing Cart Item (ZERO duplicate pizzas!) ──
   // e.g. cart has 1× Margherita (Medium), user says "एक extra cheese और एक cheesy dip कर दीजिए":
   // upgrade that existing cart line via removeFromCart + merged addToCart instead of adding a 2nd pizza!
-  const isRemoveIntentPre = REMOVE_INTENT_REGEX.test(transcript) || isExtraRemoval(transcript, cartSnapshot);
+  const isRemoveIntentPre = REMOVE_INTENT_REGEX.test(transcript);
   const explicitAnotherItemRegex =
     /(?:\b(?:ek\s+aur|another|one\s+more|second|2nd|dusra|doosra|new\s+pizza|new\s+burger|aur\s+ek\s+(?:pizza|burger|margherita|farmhouse|paneer|coke|coffee|drink))\b|एक\s+और|दूसरा|और\s+एक\s+(?:पिज़्ज़ा|पिज्जा|बर्गर|कोक))/i;
   if (!isRemoveIntentPre && !explicitAnotherItemRegex.test(transcript) && cartSnapshot.length > 0) {
@@ -935,7 +978,7 @@ export function evaluateStateTransition(
   }
 
   // ── Rule 0A: Remove Intent Guard (selective ADD-ON removal + NEVER jump to checkout!) ──
-  const isRemoveIntent = isRemoveIntentPre;
+  const isRemoveIntent = REMOVE_INTENT_REGEX.test(transcript);
   if (isRemoveIntent) {
     // Strip any accidental checkout/summary/order tools!
     toolCalls = toolCalls.filter(
@@ -1019,21 +1062,7 @@ export function evaluateStateTransition(
       }
     }
 
-    // A missing option name never authorizes removing the only cart line.
-    // Also discard a destructive model suggestion for unresolved option edits.
-    if (
-      !handledAddonRemoval &&
-      (isExtraRemoval(transcript, cartSnapshot) ||
-        isContradictoryExtraRequest(transcript, cartSnapshot) ||
-        isExtraQuantityEdit(transcript, cartSnapshot))
-    ) {
-      toolCalls = [];
-      replyTextHindi = displayText = isContradictoryExtraRequest(transcript, cartSnapshot)
-        ? "Should I remove all add-ons, or reduce every add-on to quantity 1?"
-        : "Which add-ons should I remove? Your cart is unchanged.";
-      quickChipsOverride = [];
-      moodOverride = "confused";
-    } else if (!handledAddonRemoval && !hasTool("removeFromCart") && !hasTool("updateCartItem")) {
+    if (!handledAddonRemoval && !hasTool("removeFromCart") && !hasTool("updateCartItem")) {
       if (cartSnapshot.length === 0) {
         replyTextHindi = "आपका कार्ट अभी खाली है जी, हटाने के लिए कोई आइटम नहीं है।";
         displayText = replyTextHindi;
@@ -1041,24 +1070,14 @@ export function evaluateStateTransition(
         quickChipsOverride = buildCategoryChips(menuContext, false);
       } else if (cartSnapshot.length === 1) {
         const sole = cartSnapshot[0]!;
-        const explicitWhole = isExplicitWholeItemRemoval(transcript);
-        if (!explicitWhole && (isAmbiguousRemovalPronoun(transcript) || sole.addOns.length > 0)) {
-          replyTextHindi = displayText = "Do you mean the add-ons or the whole pizza?";
-          moodOverride = "confused";
-          quickChipsOverride = [
-            { id: "rm-ask-ao", label: "Remove add-ons only", value: "Remove all add-ons" },
-            { id: "rm-ask-whole", label: "Remove whole pizza", value: "Remove the whole pizza" },
-          ];
-        } else {
-          toolCalls.push({
-            name: "removeFromCart",
-            args: { cartItemId: sole.cartItemId },
-          });
-          replyTextHindi = `जी, ${sole.name}${sole.variantName ? ` (${sole.variantName})` : ""} कार्ट से हटा दिया गया है। कुछ और जोड़ना चाहेंगे?`;
-          displayText = replyTextHindi;
-          moodOverride = "speaking";
-          quickChipsOverride = buildCategoryChips(menuContext, false);
-        }
+        toolCalls.push({
+          name: "removeFromCart",
+          args: { cartItemId: sole.cartItemId },
+        });
+        replyTextHindi = `जी, ${sole.name}${sole.variantName ? ` (${sole.variantName})` : ""} कार्ट से हटा दिया गया है। कुछ और जोड़ना चाहेंगे?`;
+        displayText = replyTextHindi;
+        moodOverride = "speaking";
+        quickChipsOverride = buildCategoryChips(menuContext, false);
       } else {
         // 2+ items in cart and ambiguous "इसे remove कर दो" -> ASK which item with quick chips!
         const listed = cartSnapshot
@@ -1077,11 +1096,12 @@ export function evaluateStateTransition(
     }
   }
 
-  // ── Rule 0B: Availability Question Guard (check live add-ons + items accurately!) ──
-  const isPureAvailabilityAsk =
-    !isRemoveIntent && isAvailabilityQuestion(transcript);
-  if (isPureAvailabilityAsk && !hasTool("addToCart") && !hasTool("filterMenu")) {
-    // Check if the user is asking about a live add-on (e.g. "cheesy dip nahi hai aapke paas abhi?")
+  // ── Rule 0A: Cart-Status Verification ("क्या आपने burger में cheese slice add कर दी थी?") ──
+  const isCartStatusAsk =
+    /(?:kya\s+aapne|add\s+kar\s+di\s+thi|add\s+ki\s+thi|add\s+hua\s+kya|jod\s+diya\s+tha|laga\s+di\s+thi|क्या\s+आपने|ऐड\s+कर\s+दी|जोड़\s+दी\s+थी|कर\s+दी\s+थी|लग\s+गई\s+थी|जुड़\s+गया\s+क्या)/i.test(
+      transcript
+    );
+  if (isCartStatusAsk && cartSnapshot.length > 0 && !hasTool("addToCart") && !hasTool("modifyCartItemAddOns")) {
     let matchedAddOn: ReturnType<typeof findLiveAddOn> = null;
     for (const item of menuContext.items) {
       for (const ao of item.addOns) {
@@ -1093,13 +1113,65 @@ export function evaluateStateTransition(
       if (matchedAddOn) break;
     }
     if (matchedAddOn) {
-      const itemsList = matchedAddOn.supportedItemNames.slice(0, 2).join(" / ");
-      replyTextHindi = `हाँ जी, ${matchedAddOn.addOn.name} (₹${matchedAddOn.addOn.price}) बिल्कुल उपलब्ध है! ये एक add-on है — क्या इसे ${itemsList} के साथ जोड़ दूँ?`;
+      const aoLower = matchedAddOn.addOn.name.toLowerCase();
+      const targetCartLine =
+        [...cartSnapshot].reverse().find((ci) => {
+          const nameLow = ci.name.toLowerCase();
+          return (
+            (/burger|बर्गर/i.test(transcript) && nameLow.includes("burger")) ||
+            (/pizza|पिज़्ज़ा|पिज्जा/i.test(transcript) && nameLow.includes("pizza")) ||
+            ci.addOns.some((a) => a.name.toLowerCase().includes(aoLower))
+          );
+        }) ?? cartSnapshot[cartSnapshot.length - 1]!;
+      const alreadyAdded = targetCartLine.addOns.some((a) =>
+        a.name.toLowerCase().includes(aoLower)
+      );
+      if (alreadyAdded) {
+        replyTextHindi = `हाँ जी, ${targetCartLine.name} में ${matchedAddOn.addOn.name} जुड़ चुकी है!`;
+        displayText = replyTextHindi;
+        moodOverride = "happy_cart";
+      } else {
+        replyTextHindi = `सॉरी जी, ${targetCartLine.name} में ${matchedAddOn.addOn.name} नहीं जुड़ी थी। क्या अभी जोड़ दूँ?`;
+        displayText = replyTextHindi;
+        moodOverride = "confused";
+        quickChipsOverride = [
+          {
+            id: `fix-add-ao-${matchedAddOn.addOn.id}`,
+            label: `+ ${matchedAddOn.addOn.name}`,
+            value: `${targetCartLine.name} mein ${matchedAddOn.addOn.name} add kar do`,
+          },
+          { id: "fix-ao-no", label: "Rehne Do", value: "Rehne do, checkout karo" },
+        ];
+      }
+    }
+  }
+
+  // ── Rule 0B: Availability Question Guard (check live add-ons + items accurately!) ──
+  const isPureAvailabilityAsk =
+    !isCartStatusAsk && !isRemoveIntent && isAvailabilityQuestion(transcript);
+  if (isPureAvailabilityAsk && !hasTool("addToCart") && !hasTool("filterMenu")) {
+    // Check if the user is asking about a live add-on (e.g. "cheesy dip nahi hai kya?")
+    let matchedAddOn: ReturnType<typeof findLiveAddOn> = null;
+    for (const item of menuContext.items) {
+      for (const ao of item.addOns) {
+        if (transcript.toLowerCase().includes(ao.name.toLowerCase())) {
+          matchedAddOn = findLiveAddOn(menuContext, ao.name);
+          break;
+        }
+      }
+      if (matchedAddOn) break;
+    }
+    if (matchedAddOn) {
+      const cleanNames = matchedAddOn.supportedItemNames
+        .slice(0, 2)
+        .map((n) => n.replace(/^\d+\.\s*/, "").trim());
+      const itemsList = cleanNames.join(" / ");
+      replyTextHindi = `हाँ जी, ${matchedAddOn.addOn.name} उपलब्ध है! क्या इसे ${itemsList} के साथ जोड़ दूँ?`;
       displayText = replyTextHindi;
       moodOverride = "speaking";
-      quickChipsOverride = matchedAddOn.supportedItemNames.slice(0, 2).map((name) => ({
+      quickChipsOverride = cleanNames.map((name) => ({
         id: `ao-q-${name.toLowerCase().replace(/\s+/g, "-")}`,
-        label: `➕ ${name} + ${matchedAddOn.addOn.name}`,
+        label: `+ ${name} + ${matchedAddOn.addOn.name}`,
         value: `${name} ke saath ${matchedAddOn.addOn.name} add kar do`,
       }));
     }
@@ -1214,6 +1286,13 @@ export function evaluateStateTransition(
         ? `Cash (${paymentVenue})`
         : `Cash या UPI (${paymentVenue})`;
 
+  const attemptedSubmit = hasTool("submitOrderToPOS");
+  const isDryRunConfirmResponse =
+    !attemptedSubmit &&
+    input.response.mood === "order_confirmed" &&
+    /\[DRY RUN\]|TEST-\d{6}\d+/i.test(input.response.displayText);
+  const confirmedIntent = hasExplicitConfirmIntent(transcript);
+
   // Track whether the frontend should pop open the quick Customer Details modal (voice + typing)
   let requestCustomerModal = false;
   let customerModalFields: CustomerModalField[] = [];
@@ -1293,8 +1372,60 @@ export function evaluateStateTransition(
     }
   }
 
+  // Explicit confirm while already in FINAL_SUMMARY with all prerequisites satisfied:
+  // prevent infinite showOrderSummary loop if Gemini re-emits showOrderSummary instead of submitOrderToPOS!
+  let forcedConfirmSubmit = false;
+  const hasMutatingOrBrowseTool =
+    hasTool("addToCart") ||
+    hasTool("filterMenu") ||
+    hasTool("openItemOptions") ||
+    hasTool("removeFromCart") ||
+    hasTool("updateCartItem") ||
+    hasTool("setCustomerInfo") ||
+    hasTool("setOrderType");
+  if (
+    previousState === "FINAL_SUMMARY" &&
+    hasSeenSummary === true &&
+    cartSnapshot.length > 0 &&
+    confirmedIntent &&
+    !hasMutatingOrBrowseTool &&
+    !EDIT_CART_REGEX.test(transcript) &&
+    !EDIT_CUSTOMER_INFO_REGEX.test(transcript) &&
+    effectiveOrderType &&
+    !missingPhoneForOrderType &&
+    !missingDeliveryLocation &&
+    !attemptedSubmit &&
+    !isDryRunConfirmResponse
+  ) {
+    forcedConfirmSubmit = true;
+    toolCalls = toolCalls.filter((t) => t.name !== "showOrderSummary");
+    const cartHash = computeCartHash(cartSnapshot);
+    const idempotencyKey = `confirm-${request.sessionId}-${cartHash}`;
+    const tokenRes = consumeConfirmationToken(idempotencyKey, cartHash, request.sessionId);
+
+    if (!tokenRes.accepted) {
+      replyTextHindi =
+        "आपका ऑर्डर पहले ही कन्फ़र्म हो चुका है जी, दोबारा भेजने की ज़रूरत नहीं है।";
+      displayText = replyTextHindi;
+      moodOverride = "order_confirmed";
+    } else if (isMascotDryRun()) {
+      const mockOrderNo = generateMockOrderNumber();
+      replyTextHindi = `धन्यवाद जी! आपका टेस्ट ऑर्डर कन्फ़र्म हो गया है — मॉक ऑर्डर नंबर ${mockOrderNo} (कुल ${grandTotal} रुपये, ${paymentLabelHindi})। असली POS में नहीं भेजा गया।`;
+      displayText = `[DRY RUN] Order ${mockOrderNo} — Total ₹${grandTotal} (${paymentLabelHindi}, NOT sent to real POS).`;
+      moodOverride = "order_confirmed";
+    } else {
+      toolCalls.push({
+        name: "submitOrderToPOS",
+        args: { userConfirmed: true, idempotencyKey },
+      });
+      replyTextHindi = `धन्यवाद जी! आपका ऑर्डर (कुल ${grandTotal} रुपये, ${paymentLabelHindi}) किचन में भेजा जा रहा है।`;
+      displayText = replyTextHindi;
+      moodOverride = "order_confirmed";
+    }
+  }
+
   // Answer delivery-charge questions honestly BEFORE hitting generic summary gate
-  if (isDeliveryFeeQuestion) {
+  if (isDeliveryFeeQuestion && !attemptedSubmit && !isDryRunConfirmResponse) {
     toolCalls = toolCalls.filter(
       (t) =>
         t.name !== "showOrderSummary" &&
@@ -1333,13 +1464,17 @@ export function evaluateStateTransition(
 
   // Enforce Checkout Prerequisite Gate whenever trying to summarize, confirm phone/payment, or submit!
   let checkoutGateState: ConversationState | undefined;
+  let askedPaymentChoice = false;
   if (
+    !forcedConfirmSubmit &&
     !invalidPhoneBlockCode &&
     !isDeliveryFeeQuestion &&
     cartSnapshot.length > 0 &&
     (isCheckoutOrSummaryAttempt ||
       isConfirmingExistingPhone ||
-      Boolean(spokenPayment))
+      Boolean(spokenPayment) ||
+      attemptedSubmit ||
+      isDryRunConfirmResponse)
   ) {
     if (!effectiveOrderType) {
       transitionBlocked = true;
@@ -1353,8 +1488,8 @@ export function evaluateStateTransition(
           t.name !== "requestOrderConfirmation"
       );
       replyTextHindi = isLocationSharedAck
-        ? `जी, आपकी लोकेशन मिल गई है! कुल ${grandTotal} रुपये (5% GST सहित) — क्या आप Delivery, Self Pickup या Dine-In चुनेंगे?`
-        : `जी, कुल ${grandTotal} रुपये (5% GST सहित)। ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?`;
+        ? `जी, आपकी लोकेशन मिल गई है! कुल ${grandTotal} रुपये (5% GST सहित) — आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?`
+        : `जी, कुल ${grandTotal} रुपये (5% GST सहित)। आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?`;
       displayText = replyTextHindi;
       moodOverride = "speaking";
     } else if (missingPhoneForOrderType) {
@@ -1430,17 +1565,62 @@ export function evaluateStateTransition(
     }
   }
 
+  if (!forcedConfirmSubmit && !checkoutGateState && (attemptedSubmit || isDryRunConfirmResponse)) {
+    const canSubmit =
+      previousState === "FINAL_SUMMARY" &&
+      hasSeenSummary === true &&
+      cartSnapshot.length > 0 &&
+      confirmedIntent;
+
+    if (!canSubmit) {
+      transitionBlocked = true;
+      blockReason =
+        previousState !== "FINAL_SUMMARY" || !hasSeenSummary
+          ? "ORDER_SUBMITTED_BLOCKED_SUMMARY_SKIPPED"
+          : cartSnapshot.length === 0
+            ? "ORDER_SUBMITTED_BLOCKED_EMPTY_CART"
+            : "ORDER_SUBMITTED_BLOCKED_NO_CONFIRM";
+
+      toolCalls = toolCalls.filter((t) => t.name !== "submitOrderToPOS");
+      if (cartSnapshot.length > 0 && !hasTool("showOrderSummary")) {
+        toolCalls.push({ name: "showOrderSummary", args: {} });
+      }
+      if (cartSnapshot.length > 0 && !hasTool("requestOrderConfirmation")) {
+        toolCalls.push({
+          name: "requestOrderConfirmation",
+          args: { summaryReadBack: true },
+        });
+      }
+
+      if (cartSnapshot.length > 0) {
+        const phoneReadback = hasValidPhone && effectivePhone
+          ? `, नंबर ${formatPhoneForSpeech(effectivePhone)}`
+          : "";
+        replyTextHindi = `कृपया कन्फ़र्म करें जी: ${effectiveOrderType}${phoneReadback}, कुल ${grandTotal} रुपये (5% GST सहित, पेमेंट ${paymentLabelHindi})। क्या ऑर्डर भेज दूँ?`;
+        displayText = replyTextHindi;
+        moodOverride = "speaking";
+      } else {
+        replyTextHindi =
+          "आपका कार्ट अभी खाली है जी! बताइए, क्या ऑर्डर करना चाहेंगे?";
+        displayText = replyTextHindi;
+        moodOverride = "confused";
+      }
+    }
+  }
+
   // ── Rule 3: Determine Next State ──
   let nextState: ConversationState = previousState;
 
   const isCustomerEdit =
     previousState === "FINAL_SUMMARY" &&
+    !forcedConfirmSubmit &&
     (hasTool("setCustomerInfo") ||
       hasTool("setOrderType") ||
       EDIT_CUSTOMER_INFO_REGEX.test(transcript));
 
-  const isCartEditFromSummary =
+    const isCartEditFromSummary =
     previousState === "FINAL_SUMMARY" &&
+    !forcedConfirmSubmit &&
     (hasTool("filterMenu") ||
       hasTool("openItemOptions") ||
       hasTool("addToCart") ||
@@ -1448,7 +1628,17 @@ export function evaluateStateTransition(
       hasTool("updateCartItem") ||
       EDIT_CART_REGEX.test(transcript));
 
-  if (invalidPhoneBlockCode) {
+  const hasValidSubmittedOrder =
+    forcedConfirmSubmit ||
+    (!transitionBlocked &&
+      (hasTool("submitOrderToPOS") || isDryRunConfirmResponse) &&
+      previousState === "FINAL_SUMMARY" &&
+      hasSeenSummary === true &&
+      confirmedIntent);
+
+  if (hasValidSubmittedOrder) {
+    nextState = "ORDER_SUBMITTED";
+  } else if (invalidPhoneBlockCode) {
     nextState = "COLLECT_CUSTOMER_INFO";
     hasSeenSummary = false;
   } else if (checkoutGateState) {
@@ -1524,23 +1714,47 @@ export function evaluateStateTransition(
     if (effectiveOrderType === "PICKUP" || effectiveOrderType === "DINE_IN") {
       toolCalls = toolCalls.filter((t) => t.name !== "requestDeliveryLocation");
     }
-    if (effectiveOrderType === "PICKUP" && !hasValidPhone) {
-      replyTextHindi =
-        "जी, Self Pickup सेट है! कृपया बॉक्स में अपना नंबर डालिए — बोलकर या लिखकर भर सकते हैं।";
-      displayText = replyTextHindi;
-      if (cartSnapshot.length > 0) openCustomerModal(["name", "phone"]);
-    } else if (effectiveOrderType === "DELIVERY" && (!hasValidPhone || missingDeliveryLocation)) {
-      replyTextHindi =
-        "जी, Home Delivery सेट है! कृपया बॉक्स में अपना नंबर और लोकेशन डालिए — बोलकर या लिखकर भर सकते हैं।";
-      displayText = replyTextHindi;
-      if (cartSnapshot.length > 0) {
-        openCustomerModal(["name", "phone", "address", "gps"]);
+    if (effectiveOrderType === "PICKUP") {
+      if (!hasValidPhone) {
+        replyTextHindi =
+          "जी, Self Pickup सेट है! कृपया अपना नाम और नंबर डालिए — पेमेंट काउंटर पर या अभी नंबर/UPI पर कर सकते हैं।";
+        displayText = replyTextHindi;
+        if (cartSnapshot.length > 0) openCustomerModal(["name", "phone"]);
+      } else if (!nextPreferredPayment) {
+        replyTextHindi =
+          "पिकअप के लिए आप काउंटर पर आकर पेमेंट करेंगे, या अभी से नंबर/UPI पर पेमेंट करना चाहेंगे?";
+        displayText = replyTextHindi;
+        quickChipsOverride = [
+          { id: "sm-pk-counter", label: "Counter Par Pickup Ke Time", value: "Counter par pickup ke time" },
+          { id: "sm-pk-upi", label: "Abhi Number/UPI Par", value: "Abhi number UPI par" },
+        ];
       }
-    } else if (effectiveOrderType === "DINE_IN" && !customerContext.name) {
-      replyTextHindi =
-        "जी, Dine-In सेट है! कृपया अपना नाम डालिए जी (फ़ोन नंबर optional है)।";
+    } else if (effectiveOrderType === "DELIVERY") {
+      if (!hasValidPhone || missingDeliveryLocation) {
+        replyTextHindi =
+          "जी, Home Delivery सेट है! कृपया अपना नंबर और GPS लोकेशन डालिए जी।";
+        displayText = replyTextHindi;
+        if (cartSnapshot.length > 0) {
+          openCustomerModal(["name", "phone", "address", "gps"]);
+        }
+      } else if (!nextPreferredPayment) {
+        replyTextHindi =
+          "अभी वेबसाइट पर ऑनलाइन पेमेंट नहीं है — डिलीवरी पर आप Cash on Delivery करेंगे या UPI on Delivery?";
+        displayText = replyTextHindi;
+        quickChipsOverride = [
+          { id: "sm-del-cod", label: "Cash on Delivery", value: "Cash on Delivery" },
+          { id: "sm-del-upi", label: "UPI on Delivery", value: "UPI on Delivery" },
+        ];
+      }
+    } else if (effectiveOrderType === "DINE_IN") {
+      nextPreferredPayment = "CASH";
+      replyTextHindi = !customerContext.name
+        ? "ठीक है, Dine-In के लिए आप काउंटर पर Cash या UPI से पेमेंट कर दीजिएगा। कृपया अपना नाम बता दीजिए (फ़ोन optional है)।"
+        : "ठीक है, Dine-In के लिए आप काउंटर पर Cash या UPI से पेमेंट कर दीजिएगा।";
       displayText = replyTextHindi;
-      if (cartSnapshot.length > 0) openCustomerModal(["name", "phone"]);
+      if (cartSnapshot.length > 0 && !customerContext.name) {
+        openCustomerModal(["name", "phone"]);
+      }
     }
   } else if (hasTool("setCustomerInfo") || hasTool("requestDeliveryLocation")) {
     nextState = "COLLECT_CUSTOMER_INFO";
@@ -1578,7 +1792,8 @@ export function evaluateStateTransition(
       quickChipsOverride = buildCategoryChips(menuContext, false);
     }
   } else if (
-    EDIT_CUSTOMER_INFO_REGEX.test(transcript)
+    EDIT_CUSTOMER_INFO_REGEX.test(transcript) &&
+    !hasValidSubmittedOrder
   ) {
     nextState = "COLLECT_CUSTOMER_INFO";
     hasSeenSummary = false;
@@ -1745,7 +1960,9 @@ export function evaluateStateTransition(
   } else if (
     !isRemoveIntent &&
     addedTurnCalls.length === 1 &&
-    optionTurnCalls.length === 0
+    optionTurnCalls.length === 0 &&
+    !toolCalls.some((t) => t.name === "orderMultipleItems") &&
+    !/,|(?:\b(?:aur|and|plus)\b)|और/i.test(transcript)
   ) {
     const added = addedTurnCalls[0]!;
     const dbItem = menuContext.items.find((i) => i.id === added.args.menuItemId);
@@ -1772,6 +1989,9 @@ export function evaluateStateTransition(
     transitionBlocked = true;
     blockReason = blockReason ?? `ILLEGAL_TRANSITION:${previousState}->${nextState}`;
     nextState = previousState;
+    if (nextState !== "FINAL_SUMMARY" && nextState !== "ORDER_SUBMITTED") {
+      hasSeenSummary = false;
+    }
   }
 
   // ── Rule 4: Derive State-Driven Mood & Quick Chips ──

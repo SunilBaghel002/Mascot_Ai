@@ -30,14 +30,36 @@ import {
   normalizeHindiPhoneNumber,
   splitTextForPipelinedTTS,
 } from "@/lib/mascot/normalizer";
+import {
+  AdaptiveBargeInDetector,
+  attachPcmCapture,
+  computeSpeechBandEnergyRatio,
+  concatFloat32Chunks,
+  createSpeechBandpassChain,
+  encodePcm16kHzWav,
+  MIN_VALID_SPEECH_PEAK_RMS,
+  MIN_VOICED_FRAME_MS,
+  PcmPreRollRingBuffer,
+  POST_TTS_ECHO_COOLDOWN_MS,
+  PRE_ROLL_SAMPLES,
+  TurnCancellationGuard,
+  type PcmCaptureHandle,
+  type VoicePhase,
+} from "@/lib/mascot/voiceEngine";
+import MascotCustomizationDock from "@/components/mascot/MascotCustomizationDock";
+import { isChatHistoryEnabled } from "@/lib/mascot/uiConfig";
 import type {
+  CheckoutFlowState,
   MascotCartItemSnapshot,
   MascotChatResponse,
+  MascotCustomizationQueueItem,
   MascotHistoryTurn,
+  MascotInputSource,
   MascotMood,
   MascotOrderType,
   MascotQuickChip,
   MascotToolCall,
+  SessionWorkingMemory,
 } from "@/types/mascot";
 
 interface TurnLatencies {
@@ -154,16 +176,18 @@ const MOOD_VISUALS: Record<MascotMood, MoodVisual> = {
   },
 };
 
-const VAD_SPEECH_THRESHOLD = 0.045; // Ignores laptop fans, clicks, faint background/Meet bleed
-const VAD_TRIGGER_FRAMES = 4; // Require sustained speech before starting recorder
-const VAD_MIN_VOICED_FRAMES = 6; // Drop tiny coughs/bumps before calling STT
-const VAD_POST_TTS_COOLDOWN_MS = 650; // Prevent speaker echo from re-triggering mic
-const DEFAULT_VAD_SILENCE_STOP_MS = 1100; // Natural mid-sentence pause tolerance (tunable in dock)
-const VAD_SHORT_UTT_GRACE_MS = 600; // Extra grace on short openers ("हमें...") so speech isn't cut off
-const VAD_MIN_SPEECH_MS = 450;
-const VAD_MAX_UTTERANCE_MS = 18_000;
-const SPEECH_AUDIO_BITRATE = 32_000; // Smaller fast-uploading mobile speech clips
+const BARGE_IN_SUSTAIN_MS = 140; // Instant human interrupt (<150ms) backed by voiceEngine.ts
+const VAD_POLL_INTERVAL_MS = 20;
+const SINGLE_CLIP_TTS_MAX_CHARS = 140; // Keep greetings & short replies as 1 seamless MP3
+const PLAYBACK_WATCHDOG_MS = 20_000;
+const DEFAULT_VAD_SILENCE_STOP_MS = 750; // Snappy turn-taking endpoint (tunable in dock)
+const VAD_SHORT_UTT_GRACE_MS = 500; // Extra grace on short openers ("हमें...") so speech isn't cut off
+const VAD_MAX_UTTERANCE_MS = 30_000;
 const VISUALIZER_BAR_COUNT = 12;
+void BARGE_IN_SUSTAIN_MS;
+void POST_TTS_ECHO_COOLDOWN_MS;
+void MIN_VALID_SPEECH_PEAK_RMS;
+void MIN_VOICED_FRAME_MS;
 
 interface VoicePresetOption {
   id: string;
@@ -263,6 +287,10 @@ export default function MascotAgentTestPage() {
   const [deliveryFeeInfo, setDeliveryFeeInfo] = useState<string | null>(null);
   const [orderType, setOrderType] = useState<MascotOrderType | undefined>();
   const [hasSeenSummary, setHasSeenSummary] = useState(false);
+  const [confirmationToken, setConfirmationToken] = useState<string | null>(null);
+  const [customizationQueue, setCustomizationQueue] = useState<MascotCustomizationQueueItem[]>([]);
+  const [workingMemory, setWorkingMemory] = useState<SessionWorkingMemory | null>(null);
+  const [checkoutFlow, setCheckoutFlow] = useState<CheckoutFlowState | null>(null);
   const [machineState, setMachineState] = useState("GREETING");
   const [paymentMethod, setPaymentMethod] = useState<string | null>(null);
 
@@ -271,6 +299,21 @@ export default function MascotAgentTestPage() {
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [voiceTelemetry, setVoiceTelemetry] = useState<{
+    micRms: number;
+    noiseFloor: number;
+    bargeInThreshold: number;
+    voicePhase: VoicePhase;
+    lastBargeInCutMs: number | null;
+    replyCharCount: number;
+  }>({
+    micRms: 0,
+    noiseFloor: 0.008,
+    bargeInThreshold: 0.032,
+    voicePhase: "idle",
+    lastBargeInCutMs: null,
+    replyCharCount: 0,
+  });
   const [statusLabel, setStatusLabel] = useState("Ready — tap Live Voice once or type");
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [vadSilenceMs, setVadSilenceMs] = useState(DEFAULT_VAD_SILENCE_STOP_MS);
@@ -301,17 +344,23 @@ export default function MascotAgentTestPage() {
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const vadRafRef = useRef<number | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
+  const bandpassCleanupRef = useRef<(() => void) | null>(null);
+  const pcmCaptureRef = useRef<PcmCaptureHandle | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const preRollBufferRef = useRef(new PcmPreRollRingBuffer(PRE_ROLL_SAMPLES));
+  const utterancePcmRef = useRef<Float32Array[]>([]);
+  const bargeInDetectorRef = useRef(new AdaptiveBargeInDetector());
+  const turnGuardRef = useRef(new TurnCancellationGuard());
+  const lastMeterUpdateAtRef = useRef(0);
   const speechStartedAtRef = useRef<number | null>(null);
   const lastVoiceAtRef = useRef<number>(0);
   const isRecordingUtteranceRef = useRef(false);
-  const triggerFramesRef = useRef(0);
-  const voicedFramesRef = useRef(0);
-  const ttsEndedAtRef = useRef<number>(0);
+  const voicedFrameMsRef = useRef(0);
+  const peakRmsRef = useRef(0);
+  const lastMonitorAtRef = useRef(0);
   const isCustomerModalOpenRef = useRef(false);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  const turnGenerationIdRef = useRef(0);
   const vadSilenceMsRef = useRef(DEFAULT_VAD_SILENCE_STOP_MS);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
@@ -322,6 +371,10 @@ export default function MascotAgentTestPage() {
     sessionId: "dev-session-init",
     history: [] as MascotHistoryTurn[],
     cart: [] as MascotCartItemSnapshot[],
+    confirmationToken: null as string | null,
+    customizationQueue: [] as MascotCustomizationQueueItem[],
+    workingMemory: null as SessionWorkingMemory | null,
+    checkoutFlow: null as CheckoutFlowState | null,
     customerName: "",
     customerPhone: "",
     deliveryAddress: "",
@@ -339,6 +392,10 @@ export default function MascotAgentTestPage() {
       sessionId,
       history,
       cart,
+      confirmationToken,
+      customizationQueue,
+      workingMemory,
+      checkoutFlow,
       customerName,
       customerPhone,
       deliveryAddress,
@@ -354,6 +411,10 @@ export default function MascotAgentTestPage() {
     sessionId,
     history,
     cart,
+    confirmationToken,
+    customizationQueue,
+    workingMemory,
+    checkoutFlow,
     customerName,
     customerPhone,
     deliveryAddress,
@@ -413,10 +474,14 @@ export default function MascotAgentTestPage() {
       .catch(() => {});
     return () => {
       liveVoiceRef.current = false;
-      if (vadRafRef.current) cancelAnimationFrame(vadRafRef.current);
-      if (recorderRef.current && recorderRef.current.state !== "inactive") {
-        recorderRef.current.stop();
+      if (vadTimerRef.current !== null) {
+        window.clearInterval(vadTimerRef.current);
+        vadTimerRef.current = null;
       }
+      pcmCaptureRef.current?.cleanup();
+      pcmCaptureRef.current = null;
+      bandpassCleanupRef.current?.();
+      bandpassCleanupRef.current = null;
       streamRef.current?.getTracks().forEach((t) => t.stop());
       audioCtxRef.current?.close().catch(() => {});
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
@@ -438,19 +503,20 @@ export default function MascotAgentTestPage() {
     setAudioLevel(0);
     isRecordingUtteranceRef.current = false;
     speechStartedAtRef.current = null;
+    utterancePcmRef.current = [];
+    preRollBufferRef.current.clear();
+    bargeInDetectorRef.current.reset();
+    turnGuardRef.current.setPhase("idle");
 
-    if (vadRafRef.current) {
-      cancelAnimationFrame(vadRafRef.current);
-      vadRafRef.current = null;
+    if (vadTimerRef.current !== null) {
+      window.clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
     }
-    if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      try {
-        recorderRef.current.stop();
-      } catch {
-        // ignore
-      }
-    }
-    recorderRef.current = null;
+    pcmCaptureRef.current?.cleanup();
+    pcmCaptureRef.current = null;
+    bandpassCleanupRef.current?.();
+    bandpassCleanupRef.current = null;
+
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     audioCtxRef.current?.close().catch(() => {});
@@ -462,8 +528,12 @@ export default function MascotAgentTestPage() {
     }
     if (audioRef.current) {
       audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
     }
     isSpeakingTtsRef.current = false;
+    setVoiceTelemetry((prev) => ({ ...prev, micRms: 0, voicePhase: "idle" }));
     setMood("idle");
     setStatusLabel("Voice chat paused — tap Live Voice to resume");
   }, []);
@@ -621,8 +691,106 @@ export default function MascotAgentTestPage() {
           case "removeFromCart":
             setCart((prev) => prev.filter((i) => i.cartItemId !== tc.args.cartItemId));
             break;
+          case "replaceCartItem": {
+            setCart((prev) => {
+              const oldLine =
+                (tc.args.oldCartItemId
+                  ? prev.find((i) => i.cartItemId === tc.args.oldCartItemId)
+                  : undefined) ??
+                (tc.args.oldMenuItemId
+                  ? prev.find((i) => i.menuItemId === tc.args.oldMenuItemId)
+                  : undefined);
+              const remaining = oldLine
+                ? prev.filter((i) => i.cartItemId !== oldLine.cartItemId)
+                : [...prev];
+              const addOns = (tc.args.newAddOns ?? [])
+                .filter((a): a is typeof a & { name: string; price: number } =>
+                  Boolean(a.name && typeof a.price === "number")
+                )
+                .map((a) => ({
+                  id: a.addOnId ?? a.id ?? "",
+                  name: a.name,
+                  price: a.price,
+                  quantity: Math.max(1, a.quantity || 1),
+                }));
+              const unitPrice = tc.args.newAuthoritativeUnitPrice ?? 0;
+              const addOnSum = addOns.reduce((s, a) => s + a.price * a.quantity, 0);
+              const qty = tc.args.newQuantity ?? oldLine?.quantity ?? 1;
+              remaining.push({
+                cartItemId: `r-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                menuItemId: tc.args.newMenuItemId,
+                name: tc.args.newItemName ?? "Item",
+                ...(tc.args.newVariantId ? { variantId: tc.args.newVariantId } : {}),
+                ...(tc.args.newVariantName ? { variantName: tc.args.newVariantName } : {}),
+                addOns,
+                quantity: qty,
+                unitPrice,
+                totalPrice: (unitPrice + addOnSum) * qty,
+              });
+              return remaining;
+            });
+            setHasSeenSummary(false);
+            setConfirmationToken(null);
+            break;
+          }
+          case "modifyCartItemAddOns": {
+            setCart((prev) =>
+              prev.map((item) => {
+                const targetId =
+                  tc.args.cartItemId ??
+                  (tc.args.menuItemId
+                    ? [...prev].reverse().find((x) => x.menuItemId === tc.args.menuItemId)?.cartItemId
+                    : undefined);
+                if (item.cartItemId !== targetId) return item;
+                const addOns = item.addOns.map((a) => ({ ...a }));
+                for (const op of tc.args.operations) {
+                  const idx = addOns.findIndex((a) => a.id === op.addOnId);
+                  const delta = Math.max(1, Math.min(5, Math.round(op.quantity ?? 1)));
+                  if (op.action === "remove" && idx >= 0) {
+                    if (op.quantity !== undefined && addOns[idx]!.quantity > delta) {
+                      addOns[idx]!.quantity -= delta;
+                    } else {
+                      addOns.splice(idx, 1);
+                    }
+                  } else if (op.action === "add") {
+                    if (idx >= 0) {
+                      addOns[idx]!.quantity = Math.min(5, addOns[idx]!.quantity + delta);
+                      if (typeof op.price === "number") addOns[idx]!.price = op.price;
+                    } else if (op.name && typeof op.price === "number") {
+                      addOns.push({
+                        id: op.addOnId,
+                        name: op.name,
+                        price: op.price,
+                        quantity: delta,
+                      });
+                    }
+                  } else if (op.action === "set_quantity" && idx >= 0) {
+                    if ((op.quantity ?? 0) <= 0) addOns.splice(idx, 1);
+                    else addOns[idx]!.quantity = Math.min(5, op.quantity!);
+                  }
+                }
+                const addOnsSum = addOns.reduce((s, a) => s + a.price * a.quantity, 0);
+                return {
+                  ...item,
+                  addOns,
+                  totalPrice: (item.unitPrice + addOnsSum) * item.quantity,
+                };
+              })
+            );
+            break;
+          }
           case "setOrderType":
             setOrderType(tc.args.orderType);
+            if (tc.args.paymentMethod) setPaymentMethod(tc.args.paymentMethod);
+            break;
+          case "clearCart":
+            setCart([]);
+            setCustomizationQueue([]);
+            setWorkingMemory(null);
+            setCheckoutFlow(null);
+            setHasSeenSummary(false);
+            setConfirmationToken(null);
+            setPaymentMethod(null);
             break;
           case "setCustomerInfo":
             if (tc.args.name) setCustomerName(tc.args.name);
@@ -669,80 +837,141 @@ export default function MascotAgentTestPage() {
     []
   );
 
-  const playBlobAndWait = useCallback(async (blob: Blob, signal: AbortSignal): Promise<void> => {
-    const audioEl = audioRef.current;
-    if (!audioEl || signal.aborted) return;
-    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-    const url = URL.createObjectURL(blob);
-    audioUrlRef.current = url;
-    audioEl.src = url;
-    isSpeakingTtsRef.current = true;
-    setMood("speaking");
-    setStatusLabel(
-      liveVoiceRef.current
-        ? "Speaking... I'll listen again automatically"
-        : "Speaking..."
-    );
-    await new Promise<void>((resolvePlay) => {
-      const done = () => {
-        audioEl.removeEventListener("ended", done);
-        audioEl.removeEventListener("error", done);
-        signal.removeEventListener("abort", onAbort);
-        resolvePlay();
-      };
-      const onAbort = () => {
-        audioEl.pause();
-        done();
-      };
-      audioEl.addEventListener("ended", done);
-      audioEl.addEventListener("error", done);
-      signal.addEventListener("abort", onAbort, { once: true });
-      audioEl.play().catch(done);
-    });
-  }, []);
+  const playBlobAndWait = useCallback(
+    async (blob: Blob, signal: AbortSignal, genId: number): Promise<void> => {
+      const audioEl = audioRef.current;
+      if (!audioEl || signal.aborted || !turnGuardRef.current.canPlayTts(genId)) return;
+      const prevUrl = audioUrlRef.current;
+      const url = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
+      audioEl.src = url;
+      audioEl.load();
+      audioEl.currentTime = 0;
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      if (prevUrl && prevUrl !== url) {
+        URL.revokeObjectURL(prevUrl);
+      }
+      isSpeakingTtsRef.current = true;
+      turnGuardRef.current.setPhase("speaking");
+      bargeInDetectorRef.current.armPlayback(Date.now());
+      setMood("speaking");
+      setStatusLabel(
+        liveVoiceRef.current
+          ? "Speaking... interrupt anytime by speaking"
+          : "Speaking..."
+      );
+      await new Promise<void>((resolvePlay) => {
+        let settled = false;
+        let watchdog: number | null = null;
+        const done = (naturalEnd: boolean) => {
+          if (settled) return;
+          settled = true;
+          if (watchdog !== null) {
+            window.clearTimeout(watchdog);
+            watchdog = null;
+          }
+          audioEl.removeEventListener("ended", onEnded);
+          audioEl.removeEventListener("error", onError);
+          signal.removeEventListener("abort", onAbort);
+          if (naturalEnd) {
+            bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
+          }
+          resolvePlay();
+        };
+        const onEnded = () => done(true);
+        const onError = () => {
+          console.warn("[Mascot TTS] HTMLAudioElement error while playing blob.");
+          done(false);
+        };
+        const onAbort = () => {
+          audioEl.pause();
+          audioEl.currentTime = 0;
+          audioEl.removeAttribute("src");
+          audioEl.load();
+          done(false);
+        };
+        watchdog = window.setTimeout(() => {
+          console.warn("[Mascot TTS] Playback watchdog expired; releasing speaking lock.");
+          audioEl.pause();
+          done(false);
+        }, PLAYBACK_WATCHDOG_MS);
+        audioEl.addEventListener("ended", onEnded);
+        audioEl.addEventListener("error", onError);
+        signal.addEventListener("abort", onAbort, { once: true });
+        audioEl
+          .play()
+          .then(() => {
+            bargeInDetectorRef.current.armPlayback(Date.now());
+          })
+          .catch((playErr) => {
+            if (playErr?.name !== "AbortError") {
+              console.warn("[Mascot TTS] Audio playback blocked or failed:", playErr);
+            }
+            done(false);
+          });
+      });
+    },
+    []
+  );
 
   /**
    * Sentence-by-sentence pipelined TTS playback:
-   * fires Sentence 1 & Sentence 2 concurrently; plays Sentence 1 the instant it arrives!
+   * keeps short greetings/replies (<= 140 chars) as 1 seamless MP3 for 100% cache hit & zero cutoff;
+   * splits longer replies into 2 concurrent chunks.
    */
   const playTtsAndWait = useCallback(
     async (
       text: string
     ): Promise<{ ttsFirstAudioMs: number; ttsTotalMs: number; cacheHit: boolean } | undefined> => {
       if (!stateSnapshotRef.current.autoSpeak || !text.trim()) return undefined;
+      if (turnGuardRef.current.phase === "user_speaking") return undefined;
       if (ttsAbortRef.current) {
         ttsAbortRef.current.abort();
       }
       const abortCtrl = new AbortController();
       ttsAbortRef.current = abortCtrl;
+      const genId = turnGuardRef.current.generationId;
 
-      const chunks = splitTextForPipelinedTTS(text);
-      if (chunks.length === 0) return undefined;
+      const trimmed = text.trim();
+      setVoiceTelemetry((prev) => ({ ...prev, replyCharCount: trimmed.length }));
+      const rawChunks = splitTextForPipelinedTTS(trimmed);
+      if (rawChunks.length === 0) return undefined;
+      const chunks =
+        trimmed.length <= SINGLE_CLIP_TTS_MAX_CHARS || (rawChunks[0]?.length ?? 0) < 18
+          ? [trimmed]
+          : rawChunks;
       const tStart = performance.now();
 
       try {
-        // Measure pure TTS API synthesis time separately from audio playback duration!
         const chunkPromises = chunks.map((chunk) =>
           fetchTtsChunk(chunk, abortCtrl.signal)
         );
         const first = await chunkPromises[0]!;
         const ttsFirstAudioMs = Math.round(performance.now() - tStart);
 
-        // Track full synthesis time when all chunks finish downloading (excluding playback time)
         let synthTotalMs = ttsFirstAudioMs;
-        const allSynthDone = Promise.all(chunkPromises).then((all) => {
-          synthTotalMs = Math.round(performance.now() - tStart);
-          return all;
-        });
+        const allSynthDone = Promise.all(chunkPromises)
+          .then((all) => {
+            synthTotalMs = Math.round(performance.now() - tStart);
+            return all;
+          })
+          .catch(() => null);
 
-        await playBlobAndWait(first.blob, abortCtrl.signal);
+        if (turnGuardRef.current.canPlayTts(genId) && !abortCtrl.signal.aborted) {
+          await playBlobAndWait(first.blob, abortCtrl.signal, genId);
+        }
 
         let allCacheHit = first.cacheHit;
-        if (chunkPromises.length > 1 && !abortCtrl.signal.aborted) {
+        if (
+          chunkPromises.length > 1 &&
+          !abortCtrl.signal.aborted &&
+          turnGuardRef.current.canPlayTts(genId)
+        ) {
           const second = await chunkPromises[1]!;
           allCacheHit = allCacheHit && second.cacheHit;
-          if (!abortCtrl.signal.aborted) {
-            await playBlobAndWait(second.blob, abortCtrl.signal);
+          if (!abortCtrl.signal.aborted && turnGuardRef.current.canPlayTts(genId)) {
+            await playBlobAndWait(second.blob, abortCtrl.signal, genId);
           }
         }
         await allSynthDone.catch(() => {});
@@ -752,9 +981,10 @@ export default function MascotAgentTestPage() {
         if (abortCtrl.signal.aborted) return undefined;
         throw err;
       } finally {
-        isSpeakingTtsRef.current = false;
-        ttsEndedAtRef.current = Date.now();
-        triggerFramesRef.current = 0;
+        if (genId === turnGuardRef.current.generationId) {
+          isSpeakingTtsRef.current = false;
+          turnGuardRef.current.setPhase(liveVoiceRef.current ? "listening" : "idle");
+        }
         if (ttsAbortRef.current === abortCtrl) {
           ttsAbortRef.current = null;
         }
@@ -896,7 +1126,11 @@ export default function MascotAgentTestPage() {
   );
 
   const runChatTurn = useCallback(
-    async (transcript: string, sttMs?: number, contextOverrides?: ChatContextOverrides) => {
+    async (
+      transcript: string,
+      sttMs?: number,
+      contextOverrides?: ChatContextOverrides & { inputSource?: MascotInputSource }
+    ) => {
       const clean = transcript.trim();
       if (!clean) return;
 
@@ -941,8 +1175,15 @@ export default function MascotAgentTestPage() {
                   ? `Meri location detect ho gayi hai: ${effectiveAddress}`
                   : "Meri GPS location detect ho gayi hai"
                 : clean,
+            inputSource: contextOverrides?.inputSource ?? (sttMs !== undefined ? "voice" : "text"),
             history: snap.history.slice(-12),
             cartSnapshot: snap.cart,
+            ...(snap.confirmationToken ? { confirmationToken: snap.confirmationToken } : {}),
+            ...(snap.customizationQueue.length > 0
+              ? { customizationQueue: snap.customizationQueue }
+              : {}),
+            ...(snap.workingMemory ? { workingMemory: snap.workingMemory } : {}),
+            ...(snap.checkoutFlow ? { checkoutFlow: snap.checkoutFlow } : {}),
             customerContext: {
               ...(effectiveName
                 ? { savedName: effectiveName, name: effectiveName }
@@ -980,6 +1221,21 @@ export default function MascotAgentTestPage() {
           return;
         }
 
+        const serverToken = chatRes.headers.get("x-mascot-confirmation-token");
+        if (serverToken) setConfirmationToken(serverToken);
+        if (chatData.confirmationToken) setConfirmationToken(chatData.confirmationToken);
+        if (chatData.customizationQueue) setCustomizationQueue(chatData.customizationQueue);
+        if (chatData.workingMemory) setWorkingMemory(chatData.workingMemory);
+        if (chatData.checkoutFlow) {
+          setCheckoutFlow(chatData.checkoutFlow);
+          setHasSeenSummary(chatData.checkoutFlow.hasSeenSummary);
+          if (chatData.checkoutFlow.orderTypeConfirmed && chatData.checkoutFlow.orderType) {
+            setOrderType(chatData.checkoutFlow.orderType);
+          }
+          if (chatData.checkoutFlow.paymentMethod) {
+            setPaymentMethod(chatData.checkoutFlow.paymentMethod);
+          }
+        }
         applyToolCallsLocally(chatData.toolCalls);
         setMood(chatData.mood);
         if (chatData.quickChips.length > 0) setQuickChips(chatData.quickChips);
@@ -1186,66 +1442,56 @@ export default function MascotAgentTestPage() {
     [runChatTurn]
   );
 
-  const beginUtteranceRecording = useCallback(() => {
-    const stream = streamRef.current;
-    if (!stream || isRecordingUtteranceRef.current || !liveVoiceRef.current) return;
-
-    chunksRef.current = [];
-    const mimeType = pickRecorderMimeType();
-    let recorder: MediaRecorder;
-    try {
-      recorder = mimeType
-        ? new MediaRecorder(stream, {
-            mimeType,
-            audioBitsPerSecond: SPEECH_AUDIO_BITRATE,
-          })
-        : new MediaRecorder(stream, {
-            audioBitsPerSecond: SPEECH_AUDIO_BITRATE,
-          });
-    } catch {
-      recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-    }
+  const beginUtteranceRecording = useCallback((initialRms: number) => {
+    if (isRecordingUtteranceRef.current || !liveVoiceRef.current) return;
+    const preRoll = preRollBufferRef.current.snapshot();
+    utterancePcmRef.current = preRoll.length > 0 ? [preRoll] : [];
+    preRollBufferRef.current.clear();
 
     const startedAt = Date.now();
     speechStartedAtRef.current = startedAt;
     lastVoiceAtRef.current = startedAt;
-    voicedFramesRef.current = VAD_TRIGGER_FRAMES;
+    voicedFrameMsRef.current = 80;
+    peakRmsRef.current = initialRms;
+    lastMonitorAtRef.current = startedAt;
     isRecordingUtteranceRef.current = true;
+    turnGuardRef.current.setPhase("user_speaking");
     setIsUserSpeaking(true);
     setStatusLabel("Listening... pause when you finish speaking");
+  }, []);
 
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
-    };
+  const finishPcmUtterance = useCallback(() => {
+    if (!isRecordingUtteranceRef.current) return;
+    const startedAt = speechStartedAtRef.current ?? Date.now();
+    const durationMs = Date.now() - startedAt;
+    const voicedFrameMs = voicedFrameMsRef.current;
+    const peakRms = peakRmsRef.current;
+    const chunks = utterancePcmRef.current;
+    utterancePcmRef.current = [];
+    isRecordingUtteranceRef.current = false;
+    speechStartedAtRef.current = null;
+    voicedFrameMsRef.current = 0;
+    peakRmsRef.current = 0;
+    turnGuardRef.current.setPhase(liveVoiceRef.current ? "listening" : "idle");
+    setIsUserSpeaking(false);
 
-    recorder.onstop = () => {
-      const durationMs = Date.now() - startedAt;
-      const voicedFrames = voicedFramesRef.current;
-      isRecordingUtteranceRef.current = false;
-      speechStartedAtRef.current = null;
-      triggerFramesRef.current = 0;
-      voicedFramesRef.current = 0;
-      setIsUserSpeaking(false);
+    if (!liveVoiceRef.current || chunks.length === 0) return;
+    if (
+      durationMs < 250 ||
+      voicedFrameMs < MIN_VOICED_FRAME_MS ||
+      peakRms < MIN_VALID_SPEECH_PEAK_RMS
+    ) {
+      setStatusLabel("Live Voice active — ignored background noise");
+      return;
+    }
 
-      if (!liveVoiceRef.current && chunksRef.current.length === 0) return;
-      if (durationMs < VAD_MIN_SPEECH_MS || voicedFrames < VAD_MIN_VOICED_FRAMES) {
-        chunksRef.current = [];
-        setStatusLabel("Live Voice active — ignored background noise");
-        return;
-      }
-
-      const actualType = recorder.mimeType || mimeType || "audio/webm";
-      const blob = new Blob(chunksRef.current, { type: actualType });
-      chunksRef.current = [];
-      if (blob.size > 0 && liveVoiceRef.current) {
-        void transcribeAndRespond(blob, durationMs, actualType);
-      }
-    };
-
-    recorderRef.current = recorder;
-    recorder.start();
+    const pcm = concatFloat32Chunks(chunks);
+    if (pcm.length === 0) return;
+    const wavBuffer = encodePcm16kHzWav(pcm);
+    const wavBlob = new Blob([wavBuffer], { type: "audio/wav" });
+    const approxDurationMs = Math.max(durationMs, Math.round((pcm.length / 16_000) * 1000));
+    turnGuardRef.current.setPhase("thinking");
+    void transcribeAndRespond(wavBlob, approxDurationMs, "audio/wav");
   }, [transcribeAndRespond]);
 
   const startLiveVoice = useCallback(async () => {
@@ -1261,88 +1507,139 @@ export default function MascotAgentTestPage() {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         },
       });
       streamRef.current = stream;
 
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => {});
+      }
       const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      source.connect(analyser);
+      const { analyser, cleanup: cleanupBandpass } = createSpeechBandpassChain(audioCtx, source);
+      bandpassCleanupRef.current = cleanupBandpass;
+
+      const pcmHandle = await attachPcmCapture(audioCtx, source, (frame16k) => {
+        if (isRecordingUtteranceRef.current) {
+          utterancePcmRef.current.push(frame16k);
+        } else {
+          preRollBufferRef.current.push(frame16k);
+        }
+      });
+      pcmCaptureRef.current = pcmHandle;
 
       audioCtxRef.current = audioCtx;
       analyserRef.current = analyser;
       liveVoiceRef.current = true;
+      lastMonitorAtRef.current = Date.now();
+      turnGuardRef.current.setPhase("listening");
       setIsLiveVoiceOn(true);
       setMood("listening");
       setStatusLabel("Live Voice ON — just start speaking!");
 
-      const dataArray = new Uint8Array(analyser.fftSize);
+      const timeData = new Uint8Array(analyser.fftSize);
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
 
-      const monitorLoop = () => {
+      vadTimerRef.current = window.setInterval(() => {
         if (!liveVoiceRef.current || !analyserRef.current) return;
 
-        analyserRef.current.getByteTimeDomainData(dataArray);
+        analyserRef.current.getByteTimeDomainData(timeData);
+        analyserRef.current.getByteFrequencyData(freqData);
         let sumSq = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          const normalized = (dataArray[i]! - 128) / 128;
+        for (let i = 0; i < timeData.length; i++) {
+          const normalized = (timeData[i]! - 128) / 128;
           sumSq += normalized * normalized;
         }
-        const rms = Math.sqrt(sumSq / dataArray.length);
+        const rms = Math.sqrt(sumSq / timeData.length);
+        const speechBandRatio = computeSpeechBandEnergyRatio(
+          freqData,
+          audioCtx.sampleRate,
+          analyser.fftSize
+        );
         setAudioLevel(Math.min(1, rms * 8));
 
         const now = Date.now();
-        const inEchoCooldown = now - ttsEndedAtRef.current < VAD_POST_TTS_COOLDOWN_MS;
-        // Only listen for new speech while NOT busy, NOT playing TTS, NOT in echo cooldown, and modal closed
-        if (
-          !isBusyRef.current &&
-          !isSpeakingTtsRef.current &&
-          !inEchoCooldown &&
-          !isCustomerModalOpenRef.current
-        ) {
-          if (rms > VAD_SPEECH_THRESHOLD) {
-            lastVoiceAtRef.current = now;
-            if (!isRecordingUtteranceRef.current) {
-              triggerFramesRef.current += 1;
-              if (triggerFramesRef.current >= VAD_TRIGGER_FRAMES) {
-                triggerFramesRef.current = 0;
-                beginUtteranceRecording();
-              }
-            } else {
-              voicedFramesRef.current += 1;
-            }
-          } else {
-            triggerFramesRef.current = 0;
-            if (isRecordingUtteranceRef.current) {
-              const silentFor = now - lastVoiceAtRef.current;
-              const totalFor = now - (speechStartedAtRef.current ?? now);
-              // Give extra grace on short openers (< 1.2s) so words like "हमें..." aren't chopped mid-sentence!
-              const adaptiveStopMs =
-                totalFor < 1200
-                  ? vadSilenceMsRef.current + VAD_SHORT_UTT_GRACE_MS
-                  : vadSilenceMsRef.current;
-              if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
-                if (recorderRef.current && recorderRef.current.state !== "inactive") {
-                  recorderRef.current.stop();
-                }
-              }
-            }
-          }
-        } else {
-          triggerFramesRef.current = 0;
+        const frameDeltaMs = Math.min(100, Math.max(1, now - (lastMonitorAtRef.current || now)));
+        lastMonitorAtRef.current = now;
+
+        if (now - lastMeterUpdateAtRef.current >= 100) {
+          lastMeterUpdateAtRef.current = now;
+          setVoiceTelemetry((prev) => ({
+            ...prev,
+            micRms: Number(rms.toFixed(3)),
+            noiseFloor: Number(bargeInDetectorRef.current.noiseFloorRms.toFixed(3)),
+            bargeInThreshold: Number(bargeInDetectorRef.current.bargeInThreshold.toFixed(3)),
+            voicePhase: turnGuardRef.current.phase,
+          }));
         }
 
-        vadRafRef.current = requestAnimationFrame(monitorLoop);
-      };
+        if (isCustomerModalOpenRef.current) return;
 
-      vadRafRef.current = requestAnimationFrame(monitorLoop);
+        if (isRecordingUtteranceRef.current) {
+          if (rms > bargeInDetectorRef.current.idleThreshold) {
+            lastVoiceAtRef.current = now;
+            voicedFrameMsRef.current += frameDeltaMs;
+            if (rms > peakRmsRef.current) peakRmsRef.current = rms;
+          } else {
+            const silentFor = now - lastVoiceAtRef.current;
+            const totalFor = now - (speechStartedAtRef.current ?? now);
+            const adaptiveStopMs =
+              totalFor < 1100
+                ? vadSilenceMsRef.current + VAD_SHORT_UTT_GRACE_MS
+                : vadSilenceMsRef.current;
+            if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
+              finishPcmUtterance();
+            }
+          }
+          return;
+        }
+
+        const event = bargeInDetectorRef.current.step({
+          rms,
+          frameMs: frameDeltaMs,
+          nowMs: now,
+          isSpeaking: isSpeakingTtsRef.current,
+          isRecording: isRecordingUtteranceRef.current,
+          isBusy: isBusyRef.current,
+          speechBandRatio,
+        });
+
+        if (event === "trigger_barge_in") {
+          const cutStart = performance.now();
+          turnGenerationIdRef.current = turnGuardRef.current.interrupt();
+          if (ttsAbortRef.current) {
+            ttsAbortRef.current.abort();
+            ttsAbortRef.current = null;
+          }
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.currentTime = 0;
+            audioRef.current.removeAttribute("src");
+            audioRef.current.load();
+          }
+          isSpeakingTtsRef.current = false;
+          isBusyRef.current = false;
+          setIsBusy(false);
+          setMood("listening");
+          setStatusLabel("सुन रही हूँ... बोलिए!");
+          beginUtteranceRecording(rms);
+          const cutMs = Math.round(performance.now() - cutStart);
+          setVoiceTelemetry((prev) => ({
+            ...prev,
+            lastBargeInCutMs: cutMs,
+            voicePhase: "user_speaking",
+          }));
+        } else if (event === "start_idle") {
+          beginUtteranceRecording(rms);
+        }
+      }, VAD_POLL_INTERVAL_MS);
     } catch {
       setErrorMsg("Microphone permission denied. Allow mic in browser settings and retry.");
       setMood("error_offline");
     }
-  }, [beginUtteranceRecording]);
+  }, [beginUtteranceRecording, finishPcmUtterance]);
 
   const handleReset = () => {
     stopLiveVoice();
@@ -1360,6 +1657,7 @@ export default function MascotAgentTestPage() {
     setGpsCoords(null);
     setDeliveryFeeInfo(null);
     setHasSeenSummary(false);
+    setCheckoutFlow(null);
     setMachineState("GREETING");
     setPaymentMethod(null);
     setErrorMsg(null);
@@ -1475,7 +1773,7 @@ export default function MascotAgentTestPage() {
                 </div>
               )}
 
-              {messages.map((m) => (
+              {(isChatHistoryEnabled() ? messages : messages.filter((m) => m.role === "assistant").slice(-1)).map((m) => (
                 <div
                   key={m.id}
                   className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}
@@ -1538,12 +1836,95 @@ export default function MascotAgentTestPage() {
             )}
 
             {/* Quick Chips */}
+            {customizationQueue.length > 0 && (
+              <div className="px-3 py-2 border-t border-warm-100 bg-orange-50/30">
+                <MascotCustomizationDock
+                  className="w-full"
+                  queue={customizationQueue}
+                  disabled={isBusy}
+                  onDismiss={() => setCustomizationQueue([])}
+                  onSelectVariant={(queueItemId, variantId) => {
+                    setCustomizationQueue((prev) =>
+                      prev.map((card) => {
+                        if (card.queueItemId !== queueItemId) return card;
+                        const v = card.availableVariants.find((x) => x.id === variantId);
+                        if (!v) return card;
+                        const addOnSum = card.selectedAddOns.reduce((s, a) => s + a.lineTotal, 0);
+                        const unitPrice = v.fullPrice + addOnSum;
+                        return {
+                          ...card,
+                          selectedVariantId: v.id,
+                          selectedVariantName: v.name,
+                          needsVariant: false,
+                          authoritativeUnitPrice: unitPrice,
+                          authoritativeLineTotal: unitPrice * card.itemQuantity,
+                        };
+                      })
+                    );
+                  }}
+                  onChangeAddOnQty={(queueItemId, addOnId, nextQty) => {
+                    setCustomizationQueue((prev) =>
+                      prev.map((card) => {
+                        if (card.queueItemId !== queueItemId) return card;
+                        const meta = card.availableAddOnsForCurrentVariant.find((a) => a.addOnId === addOnId);
+                        if (!meta) return card;
+                        const others = card.selectedAddOns.filter((a) => a.addOnId !== addOnId);
+                        const nextAddOns =
+                          nextQty > 0
+                            ? [
+                                ...others,
+                                {
+                                  addOnId,
+                                  name: meta.name,
+                                  quantity: nextQty,
+                                  unitPrice: meta.unitPrice,
+                                  lineTotal: meta.unitPrice * nextQty,
+                                },
+                              ]
+                            : others;
+                        const varPrice =
+                          card.availableVariants.find((v) => v.id === card.selectedVariantId)?.fullPrice ??
+                          card.authoritativeUnitPrice;
+                        const addOnSum = nextAddOns.reduce((s, a) => s + a.lineTotal, 0);
+                        const unitPrice = varPrice + addOnSum;
+                        return {
+                          ...card,
+                          selectedAddOns: nextAddOns,
+                          needsAddOnCheck: false,
+                          authoritativeUnitPrice: unitPrice,
+                          authoritativeLineTotal: unitPrice * card.itemQuantity,
+                        };
+                      })
+                    );
+                  }}
+                  onConfirmCard={(queueItemId) => {
+                    const card = customizationQueue.find((c) => c.queueItemId === queueItemId);
+                    if (!card || card.needsVariant) return;
+                    const nextQueue = customizationQueue.map((c) =>
+                      c.queueItemId === queueItemId ? { ...c, status: "completed" as const } : c
+                    );
+                    setCustomizationQueue(nextQueue);
+                    const aoText = card.selectedAddOns.length > 0
+                      ? card.selectedAddOns.map((a) => `${a.quantity >= 2 ? `double ` : ""}${a.name}`).join(" and ")
+                      : "no add-ons";
+                    void runChatTurn(
+                      `${card.selectedVariantName ?? ""} ${card.itemName} with ${aoText}, done`,
+                      undefined,
+                      { inputSource: "chip" }
+                    );
+                  }}
+                />
+              </div>
+            )}
+
             <div className="px-5 py-2.5 flex gap-2 overflow-x-auto border-t border-warm-100 bg-warm-50/40">
               {quickChips.map((chip) => (
                 <button
                   key={chip.id}
                   disabled={isBusy || isDetectingLocation}
-                  onClick={() => void runChatTurn(chip.value)}
+                  onClick={() =>
+                    void runChatTurn(chip.value, undefined, { inputSource: "chip" })
+                  }
                   className="shrink-0 text-xs font-medium px-3.5 py-1.5 rounded-full bg-white hover:bg-orange-50 hover:border-orange-300 border border-warm-200 disabled:opacity-50 transition cursor-pointer shadow-xs"
                 >
                   {chip.label}
@@ -1726,6 +2107,36 @@ export default function MascotAgentTestPage() {
                   );
                 })}
               </div>
+
+              {/* Live Voice Barge-In & Reply Length Dev Tuning Meter */}
+              <div className="grid grid-cols-3 gap-1.5 pt-1 text-[10px] font-mono">
+                <div className="rounded-lg bg-warm-50 border border-warm-200 px-2 py-1">
+                  <div className="text-warm-400">micRms</div>
+                  <div className="font-bold text-warm-900">{voiceTelemetry.micRms.toFixed(3)}</div>
+                </div>
+                <div className="rounded-lg bg-warm-50 border border-warm-200 px-2 py-1">
+                  <div className="text-warm-400">noiseFloor</div>
+                  <div className="font-bold text-warm-900">{voiceTelemetry.noiseFloor.toFixed(3)}</div>
+                </div>
+                <div className="rounded-lg bg-warm-50 border border-warm-200 px-2 py-1">
+                  <div className="text-warm-400">bargeThr</div>
+                  <div className="font-bold text-warm-900">{voiceTelemetry.bargeInThreshold.toFixed(3)}</div>
+                </div>
+                <div className="rounded-lg bg-warm-50 border border-warm-200 px-2 py-1 col-span-2 truncate">
+                  <div className="text-warm-400">phase</div>
+                  <div className="font-bold text-warm-900 truncate">
+                    {voiceTelemetry.voicePhase === "speaking"
+                      ? "speaking (barge-in armed)"
+                      : voiceTelemetry.voicePhase}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-warm-50 border border-warm-200 px-2 py-1">
+                  <div className="text-warm-400">cut / len</div>
+                  <div className="font-bold text-warm-900">
+                    {voiceTelemetry.lastBargeInCutMs !== null ? `${voiceTelemetry.lastBargeInCutMs}ms` : "—"} / {voiceTelemetry.replyCharCount}c
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Order Summary / Simulated Cart (right below Mood!) */}
@@ -1755,7 +2166,15 @@ export default function MascotAgentTestPage() {
                         </div>
                         {item.addOns.length > 0 && (
                           <div className="text-warm-500">
-                            + {item.addOns.map((a) => `${a.name} (₹${a.price})`).join(", ")}
+                            + {item.addOns
+                              .map((a) => {
+                                const q = Math.max(1, a.quantity || 1);
+                                const line = Math.round(a.price * q * 100) / 100;
+                                if (q === 2) return `Double ${a.name} ×2 (₹${line})`;
+                                if (q > 2) return `${a.name} ×${q} (₹${line})`;
+                                return `${a.name} (₹${line})`;
+                              })
+                              .join(", ")}
                           </div>
                         )}
                       </div>
