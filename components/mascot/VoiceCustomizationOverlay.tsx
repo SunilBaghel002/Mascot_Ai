@@ -156,15 +156,23 @@ export default function VoiceCustomizationOverlay({
   };
 
   return (
-    <section
-      aria-label="Voice customization cards"
-      className={`fixed z-[65] left-3 right-3 bottom-[46vh] md:bottom-6 md:left-6 md:right-[412px] pointer-events-none transition-all duration-300 ease-out ${
-        isFadingOut ? "opacity-0 translate-y-2" : "opacity-100 translate-y-0"
-      }`}
-    >
+    <>
+      {/* Voice-only Glassmorphism blur backdrop (z-[60]) keeping 3D Mascot (z-[70]) crisp & unblurred! */}
       <div
-        className={`pointer-events-auto w-full ${dockMaxWidthClass} rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-[0_18px_46px_-14px_rgba(15,23,42,0.26)] overflow-hidden`}
+        aria-hidden="true"
+        className={`fixed inset-0 z-[60] bg-slate-950/20 backdrop-blur-md pointer-events-none transition-opacity duration-300 ${
+          isFadingOut ? "opacity-0" : "opacity-100"
+        }`}
+      />
+      <section
+        aria-label="Voice customization cards"
+        className={`fixed z-[65] left-3 right-3 bottom-[174px] md:bottom-6 md:left-6 md:right-[236px] pointer-events-none transition-all duration-300 ease-out ${
+          isFadingOut ? "opacity-0 translate-y-2" : "opacity-100 translate-y-0"
+        }`}
       >
+        <div
+          className={`pointer-events-auto w-full ${dockMaxWidthClass} rounded-2xl bg-white/90 backdrop-blur-xl border border-white/70 shadow-[0_20px_54px_-14px_rgba(15,23,42,0.34)] overflow-hidden`}
+        >
         {/* Compact Sleek Dock Header */}
         <div className="relative px-3.5 py-2.5 border-b border-slate-100 bg-gradient-to-r from-white via-slate-50/80 to-white flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 min-w-0">
@@ -594,5 +602,6 @@ export default function VoiceCustomizationOverlay({
         )}
       </div>
     </section>
+    </>
   );
 }

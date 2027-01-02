@@ -410,7 +410,7 @@ export function tryDeterministicFastPath(params: {
   // 5. Pure Checkout Trigger Chip (only when cart non-empty)
   if (CHECKOUT_EXACT_REGEX.test(clean) && cartSnapshot.length > 0) {
     if (!customerContext.orderType) {
-      const reply = "जी, ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?";
+      const reply = "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?";
       return finalize(
         "checkout_trigger",
         {

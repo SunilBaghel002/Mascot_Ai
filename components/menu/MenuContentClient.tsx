@@ -27,13 +27,20 @@ const BROAD_MENU_FAMILY_KEYWORDS: Record<string, string[]> = {
   pizza: ["pizza", "piza"],
   burger: ["burger"],
   momo: ["momo"],
-  drink: ["drink", "beverage", "mocktail", "cooler", "shake", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
-  beverage: ["drink", "beverage", "mocktail", "cooler", "shake", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  shake: ["shake", "cold-coffee", "cold coffee"],
+  "cold-drink": ["cold-drink", "cold drink", "cola", "coke", "soda"],
+  drink: ["drink", "beverage", "mocktail", "cooler", "shake", "cold-coffee", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  beverage: ["drink", "beverage", "mocktail", "cooler", "shake", "cold-coffee", "cola", "coke", "soda", "coffee", "tea", "water", "lassi"],
+  "ice-cream": ["ice-cream", "ice cream", "sundae"],
+  fries: ["fries", "french-fries", "french fries"],
   pasta: ["pasta"],
   sandwich: ["sandwich"],
   side: ["side", "fries", "garlic-bread", "garlic bread", "dip", "nugget", "wrap"],
-  dessert: ["dessert", "brownie", "sundae", "cake", "lava", "choco"],
+  dessert: ["dessert", "brownie", "sundae", "cake", "lava", "choco", "ice-cream", "ice cream"],
 };
+
+const GENERIC_CATEGORY_QUERY_REGEX =
+  /^(?:all\s+)?(?:pizzas?|burgers?|drinks?|beverages?|cold\s*drinks?|shakes?|thick\s*shakes?|milkshakes?|ice[\s-]*creams?|mocktails?|coolers?|momos?|pastas?|sandwich(?:es)?|fries|french\s*fries|desserts?|sides?)$/i;
 
 function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   if (!categoryParam) return true;
@@ -45,9 +52,13 @@ function matchesCategoryParam(cat: any, categoryParam: string): boolean {
   const singular = target.replace(/s$/, "");
   const familyTokens = BROAD_MENU_FAMILY_KEYWORDS[singular] ?? BROAD_MENU_FAMILY_KEYWORDS[target];
   if (familyTokens) {
-    return familyTokens.some(
-      (tok) => slug.includes(tok) || name.includes(tok)
-    );
+    // STRICT token-boundary matching so "lassi" NEVER matches "c-lassi-c" (Classic Pizzas/Burgers!)
+    // and "tea" NEVER matches "s-tea-m"!
+    return familyTokens.some((tok) => {
+      const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokenRe = new RegExp(`(?:^|[\\s_/-])${escaped}(?:s|[\\s_/-]|$)`, "i");
+      return tokenRe.test(slug) || tokenRe.test(name);
+    });
   }
   return (
     slug.includes(target) ||
@@ -127,7 +138,8 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
         : "all";
 
   // Synchronously compute initial search and highlight state to avoid layout flashes
-  let initialSearch = urlQuery;
+  let initialSearch =
+    urlCategory && GENERIC_CATEGORY_QUERY_REGEX.test(urlQuery.trim()) ? "" : urlQuery;
   let initialHighlight = "";
 
   if (initialMenuItems.length > 0) {
@@ -194,7 +206,8 @@ export default function MenuContentClient({ initialCategories, initialMenuItems,
 
   // Sync filters & searchQuery with URL parameters (category, q, veg, maxPrice, item, customize)
   useEffect(() => {
-    let finalSearch = urlQuery;
+    let finalSearch =
+      urlCategory && GENERIC_CATEGORY_QUERY_REGEX.test(urlQuery.trim()) ? "" : urlQuery;
     let finalHighlight = "";
     let matchedItem: any = null;
 

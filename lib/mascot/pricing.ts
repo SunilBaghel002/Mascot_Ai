@@ -205,7 +205,7 @@ export function calculateAuthoritativeLinePrice(params: {
 }
 
 const ADDITIONAL_UPSELL_NAME_REGEX =
-  /\b(?:ice\s*cream|oreo|kit\s*kat|brownie|cold\s*coffee|shake|coke|pepsi|sprite|fanta|masala\s*coke|french\s*fries|small\s*fries|fries|drink|beverage|combo|meal|water|mojito|mocktail|add\s+small)\b/i;
+  /\b(?:ice\s*cream|sundae|oreo|kit\s*kat|brownie|lava|cake|pastry|gulab|cold\s*coffee|shake|coke|pepsi|sprite|fanta|thums|masala\s*coke|french\s*fries|small\s*fries|fries|drink|beverage|combo|meal|water|mojito|mocktail|add\s+small)\b/i;
 
 const ADDITIONAL_UPSELL_GROUP_REGEX =
   /\b(?:add\s*on\s*cold|upsell|additional|cross[\s-]*sell|pairing|make\s*it\s*a\s*meal)\b/i;

@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import type {
   CheckoutFlowState,
+  MascotCategoryPickerCard,
   MascotCustomizationQueueItem,
   MascotErrorCode,
   MascotHistoryTurn,
@@ -85,9 +86,12 @@ export interface MascotStoreState {
   needsConfirmation: boolean;
   confirmationToken: string | null;
   customizationQueue: MascotCustomizationQueueItem[];
+  categoryPickers: MascotCategoryPickerCard[];
 
   showCustomerForm: boolean;
   showSummaryCard: boolean;
+  cartViewOpen: boolean;
+  cartViewRevision: number;
   requestedFields: CustomerFormField[];
 
   isDryRun: boolean;
@@ -134,8 +138,12 @@ export interface MascotStoreState {
   setNeedsConfirmation: (needs: boolean) => void;
   setConfirmationToken: (token: string | null) => void;
   setCustomizationQueue: (queue: MascotCustomizationQueueItem[]) => void;
+  setCategoryPickers: (pickers: MascotCategoryPickerCard[]) => void;
+  removeCategoryPicker: (pickerId: string) => void;
   setShowCustomerForm: (show: boolean, fields?: CustomerFormField[]) => void;
   setShowSummaryCard: (show: boolean) => void;
+  openCartView: () => void;
+  closeCartView: () => void;
   setIsDryRun: (dryRun: boolean) => void;
   setDryRunOrderNumber: (orderNumber: string | null) => void;
   setSubmittingOrder: (submitting: boolean) => void;
@@ -183,9 +191,12 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
   needsConfirmation: false,
   confirmationToken: null,
   customizationQueue: [],
+  categoryPickers: [],
 
   showCustomerForm: false,
   showSummaryCard: false,
+  cartViewOpen: false,
+  cartViewRevision: 0,
   requestedFields: ["name", "phone"],
 
   isDryRun: true, // Default-safe until server header confirms X-Mascot-Dry-Run: false
@@ -243,6 +254,7 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
       workingMemory: null,
       checkoutFlow: null,
       customizationQueue: [],
+      categoryPickers: [],
       savedName: "",
       customerName: "",
       customerPhone: "",
@@ -253,6 +265,8 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
       confirmationToken: null,
       showCustomerForm: false,
       showSummaryCard: false,
+      cartViewOpen: false,
+      cartViewRevision: 0,
       dryRunOrderNumber: null,
       machineState: "GREETING",
       paymentMethod: null,
@@ -290,12 +304,25 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
   setNeedsConfirmation: (needsConfirmation) => set({ needsConfirmation }),
   setConfirmationToken: (confirmationToken) => set({ confirmationToken }),
   setCustomizationQueue: (customizationQueue) => set({ customizationQueue }),
+  setCategoryPickers: (categoryPickers) => set({ categoryPickers }),
+  removeCategoryPicker: (pickerId) =>
+    set((state) => ({
+      categoryPickers: state.categoryPickers.filter((p) => p.pickerId !== pickerId),
+    })),
   setShowCustomerForm: (showCustomerForm, fields) =>
     set((state) => ({
       showCustomerForm,
       requestedFields: fields ?? state.requestedFields,
     })),
   setShowSummaryCard: (showSummaryCard) => set({ showSummaryCard }),
+  openCartView: () =>
+    set((state) => ({
+      cartViewOpen: true,
+      cartViewRevision: state.cartViewRevision + 1,
+      showSummaryCard: false,
+      showCustomerForm: false,
+    })),
+  closeCartView: () => set({ cartViewOpen: false }),
   setIsDryRun: (isDryRun) => set({ isDryRun }),
   setDryRunOrderNumber: (dryRunOrderNumber) => set({ dryRunOrderNumber }),
   setSubmittingOrder: (isSubmittingOrder) => set({ isSubmittingOrder }),
@@ -354,8 +381,11 @@ export const useMascotStore = create<MascotStoreState>((set) => ({
       needsConfirmation: false,
       confirmationToken: null,
       customizationQueue: [],
+      categoryPickers: [],
       showCustomerForm: false,
       showSummaryCard: false,
+      cartViewOpen: false,
+      cartViewRevision: 0,
       dryRunOrderNumber: null,
       isSubmittingOrder: false,
       errorCode: null,

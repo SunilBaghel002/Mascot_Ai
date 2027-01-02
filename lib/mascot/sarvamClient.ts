@@ -4,6 +4,7 @@ import {
   SarvamAITimeoutError,
   type SarvamAI,
 } from "sarvamai";
+import { getKeepAliveFetch } from "./httpPool";
 import { getLiveMenuContext } from "./menuContext";
 import type { MascotErrorCode, MascotQuickChip } from "@/types/mascot";
 
@@ -365,7 +366,10 @@ export function getSingletonSarvamClient(
   ) {
     return globalForSarvam.__mascotSarvamClient.client;
   }
-  const client = new SarvamAIClient({ apiSubscriptionKey: resolvedKey });
+  const client = new SarvamAIClient({
+    apiSubscriptionKey: resolvedKey,
+    fetch: getKeepAliveFetch(),
+  });
   globalForSarvam.__mascotSarvamClient = { apiKey: resolvedKey, client };
   return client;
 }

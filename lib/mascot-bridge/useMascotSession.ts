@@ -18,8 +18,12 @@ import {
   PcmPreRollRingBuffer,
   POST_TTS_ECHO_COOLDOWN_MS,
   PRE_ROLL_SAMPLES,
+  trimSilenceFromPcm,
   TurnCancellationGuard,
+  VAD_EXTENDED_SILENCE_STOP_MS,
   VAD_MAX_UTTERANCE_MS,
+  VAD_NORMAL_SILENCE_STOP_MS,
+  VAD_SHORT_SILENCE_STOP_MS,
   VAD_SILENCE_STOP_MS,
   type PcmCaptureHandle,
 } from "@/lib/mascot/voiceEngine";
@@ -40,13 +44,42 @@ import { formatToolCallsAsActionPills } from "@/components/mascot/MascotChatHist
 import { useMascotStore, type CustomerFormField } from "./useMascotStore";
 
 // Tuned hands-free VAD constants backed by lib/mascot/voiceEngine.ts
-const BARGE_IN_SUSTAIN_MS = 140; // Instant human interrupt (<150ms) matched with voiceEngine.ts
+const BARGE_IN_SUSTAIN_MS = 220; // Echo-safe human interrupt synced with voiceEngine.ts
 const VAD_POLL_INTERVAL_MS = 20; // Deterministic 20ms polling (never slowed by throttled rAF)
 const VAD_SHORT_UTT_GRACE_MS = 500; // Extra grace on short openers (<1.1s)
 const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
 const INACTIVITY_TIMEOUT_MS = 90_000;
-const SINGLE_CLIP_TTS_MAX_CHARS = 140; // Keep greetings & short 1-2 sentence replies as 1 seamless MP3
+const SINGLE_CLIP_TTS_MAX_CHARS = 180; // Single-shot unbroken MP3 for concise 1-2 sentence replies!
 const PLAYBACK_WATCHDOG_MS = 20_000; // Prevents isSpeakingTtsRef from ever sticking true
+
+function decodeBase64ToBlob(base64: string, mimeType = "audio/mpeg"): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+interface VoiceTurnStreamHeaders {
+  [key: string]: string | undefined;
+}
+
+function getHeaderCaseInsensitive(
+  hdrs: Headers | VoiceTurnStreamHeaders,
+  name: string
+): string | null {
+  if (hdrs instanceof Headers) return hdrs.get(name);
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(hdrs)) {
+    if (k.toLowerCase() === lower && typeof v === "string") return v;
+  }
+  return null;
+}
+
+const SLEEP_VOICE_CHECK_REGEX =
+  /^\s*(?:bye+|byee+|goodbye|band\s+kar\s*do|band\s+karo|so\s+jao|sleep|shukriya\s+bye|thank\s+you\s+bye|अलविदा|बंद\s+कर\s*दो|बंद\s+करो|सो\s+जाओ|बाय+)\s*[.!।?]*$/i;
+void VAD_SILENCE_STOP_MS;
 // Tiny 1-sample silent WAV used once per page load inside a user gesture to unlock HTMLAudioElement autoplay
 const SILENT_UNLOCK_WAV =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
@@ -84,9 +117,22 @@ export function useMascotSession() {
   const pathname = usePathname();
   const router = useRouter();
 
-  // Audio playback & lip-sync refs
+const SLEEP_VOICE_REGEX =
+  /^\s*(?:bye+|byee+|goodbye|band\s+kar\s*do|band\s+karo|so\s+jao|sleep|shukriya\s+bye|thank\s+you\s+bye|अलविदा|बंद\s+कर\s*दो|बंद\s+करो|सो\s+जाओ|बाय+)\s*[.!।?]*$/i;
+const DETECT_GPS_VOICE_REGEX =
+  /(?:detect\s+(?:my\s+)?location|location\s+detect|meri\s+location|current\s+location|gps\s+on|gps\s+detect|लोकेशन\s+डिटेक्ट|मेरी\s+लोकेशन|लोकेशन\s+ले\s+लो)/i;
+const AFFIRMATIVE_GPS_REGEX =
+  /^\s*(?:haan|han|hanji|yes|yeah|ok|okay|kar\s*lo|kar\s*do|le\s*lo|sure|हाँ|हां|जी\s*हाँ|कर\s*लो|कर\s*दो|ले\s*लो)\s*[.!।?]*$/i;
+
+// AudioContext playback & zero-re-render 60 FPS level metering refs
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const ttsAudioCtxRef = useRef<AudioContext | null>(null);
+  const ttsSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const ttsAnalyserRef = useRef<AnalyserNode | null>(null);
+  const ttsTimeDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const ttsFreqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const micLevelRef = useRef(0);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const turnGenerationIdRef = useRef(0);
@@ -96,6 +142,7 @@ export function useMascotSession() {
   const liveVoiceRef = useRef(false);
   const isBusyRef = useRef(false);
   const isSpeakingTtsRef = useRef(false);
+  const isAudioActuallyPlayingRef = useRef(false);
   const showCustomerFormRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
   const vadAudioCtxRef = useRef<AudioContext | null>(null);
@@ -120,6 +167,28 @@ export function useMascotSession() {
   const inactivityTimerRef = useRef<number | null>(null);
   const menuChipsLoadedRef = useRef(false);
   const mountedRef = useRef(true);
+  const expectedInputModeRef = useRef<"short" | "normal">("normal");
+  const voiceTurnAbortRef = useRef<AbortController | null>(null);
+  const sleepMascotRef = useRef<(withGoodbye?: boolean) => Promise<void>>(async () => {});
+  const typingFieldActiveRef = useRef(false);
+
+  const setExpectedInputMode = useCallback((mode: "short" | "normal") => {
+    expectedInputModeRef.current = mode;
+  }, []);
+
+  const setTypingFieldActive = useCallback((active: boolean) => {
+    typingFieldActiveRef.current = active;
+    if (active && isRecordingUtteranceRef.current) {
+      // Discard any in-flight keyboard-clack recording immediately when typing starts
+      utterancePcmRef.current = [];
+      isRecordingUtteranceRef.current = false;
+      speechStartedAtRef.current = null;
+      voicedFrameMsRef.current = 0;
+      peakRmsRef.current = 0;
+      turnGuardRef.current.setPhase(liveVoiceRef.current ? "listening" : "idle");
+      useMascotStore.getState().setUserSpeaking(false);
+    }
+  }, []);
 
   const {
     mouthOpen,
@@ -129,6 +198,7 @@ export function useMascotSession() {
   } = useAudioLipSync();
 
   const isUserTypingInInput = useCallback((): boolean => {
+    if (typingFieldActiveRef.current) return true;
     if (typeof document === "undefined") return false;
     const el = document.activeElement;
     if (!el) return false;
@@ -154,6 +224,27 @@ export function useMascotSession() {
         chatAbortRef.current.abort();
         chatAbortRef.current = null;
       }
+      if (voiceTurnAbortRef.current) {
+        voiceTurnAbortRef.current.abort();
+        voiceTurnAbortRef.current = null;
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      if (ttsSourceRef.current) {
+        try {
+          ttsSourceRef.current.onended = null;
+          ttsSourceRef.current.stop();
+          ttsSourceRef.current.disconnect();
+        } catch {
+          // ignore if already stopped
+        }
+        ttsSourceRef.current = null;
+      }
       const el = audioRef.current;
       if (el) {
         el.pause();
@@ -166,6 +257,7 @@ export function useMascotSession() {
         audioUrlRef.current = null;
       }
       isSpeakingTtsRef.current = false;
+      isAudioActuallyPlayingRef.current = false;
       if (isBargeIn) {
         bargeInDetectorRef.current.markBargeInTriggered();
       } else {
@@ -205,6 +297,7 @@ export function useMascotSession() {
 
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
+      micLevelRef.current = 0;
 
       vadAudioCtxRef.current?.close().catch(() => {});
       vadAudioCtxRef.current = null;
@@ -244,8 +337,39 @@ export function useMascotSession() {
     mountedRef.current = true;
     useMascotStore.getState().hydrateSavedName();
     useMascotStore.getState().hydrateSessionFromStorage();
+
+    // Non-blocking idle pre-warm of menu SWR cache, SDK singletons & Shalini MP3 clips
+    let idleHandle: number | null = null;
+    const win = typeof window !== "undefined" ? window : null;
+    const kickWarm = () => {
+      if (!mountedRef.current || menuChipsLoadedRef.current) return;
+      void fetch("/api/mascot/menu-context", { priority: "low" as RequestPriority }).catch(
+        () => {}
+      );
+    };
+    if (win) {
+      const ric = (
+        win as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          cancelIdleCallback?: (id: number) => void;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === "function") {
+        idleHandle = ric(kickWarm, { timeout: 2500 });
+      } else {
+        idleHandle = win.setTimeout(kickWarm, 1200);
+      }
+    }
+
     return () => {
       mountedRef.current = false;
+      if (win && idleHandle !== null) {
+        const cic = (
+          win as unknown as { cancelIdleCallback?: (id: number) => void }
+        ).cancelIdleCallback;
+        if (typeof cic === "function") cic(idleHandle);
+        else win.clearTimeout(idleHandle);
+      }
       clearInactivityTimer();
       stopLiveVoice("idle");
     };
@@ -261,7 +385,54 @@ export function useMascotSession() {
     }
   }, [locationAddress]);
 
-  const fetchTtsBlob = useCallback(async (text: string, signal: AbortSignal): Promise<Blob> => {
+  const ttsQuotaCooldownUntilRef = useRef(0);
+
+  const speakBrowserFallback = useCallback(
+    (text: string, signal: AbortSignal): Promise<void> =>
+      new Promise((resolve) => {
+        if (typeof window === "undefined" || !("speechSynthesis" in window) || signal.aborted) {
+          resolve();
+          return;
+        }
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(text);
+          utter.lang = "hi-IN";
+          utter.rate = 1.02;
+          const voices = window.speechSynthesis.getVoices();
+          const hiVoice =
+            voices.find((v) => /hi-IN/i.test(v.lang)) ??
+            voices.find((v) => /en-IN/i.test(v.lang));
+          if (hiVoice) utter.voice = hiVoice;
+          const onAbort = () => {
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // ignore
+            }
+            resolve();
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          utter.onend = () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          };
+          utter.onerror = () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          };
+          window.speechSynthesis.speak(utter);
+        } catch {
+          resolve();
+        }
+      }),
+    []
+  );
+
+  const fetchTtsBlob = useCallback(async (text: string, signal: AbortSignal): Promise<Blob | null> => {
+    if (Date.now() < ttsQuotaCooldownUntilRef.current) {
+      return null;
+    }
     const res = await fetch("/api/mascot/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -269,13 +440,102 @@ export function useMascotSession() {
       body: JSON.stringify({ text }),
     });
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { message?: string };
+      const err = (await res.json().catch(() => ({}))) as { message?: string; code?: string };
+      if (res.status === 402 || err.code === "SARVAM_QUOTA_EXCEEDED") {
+        // Pause Sarvam TTS retries for 60s & let browser speechSynthesis keep the mascot speaking smoothly!
+        ttsQuotaCooldownUntilRef.current = Date.now() + 60_000;
+        console.warn("[Mascot TTS] Sarvam credits exhausted (402) — using temporary browser voice fallback until recharged.");
+        return null;
+      }
       throw new Error(err.message || `TTS error (${res.status})`);
     }
     return res.blob();
   }, []);
 
+  const ensureTtsAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === "undefined") return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!ttsAudioCtxRef.current || ttsAudioCtxRef.current.state === "closed") {
+      ttsAudioCtxRef.current = new AudioCtx();
+    }
+    if (ttsAudioCtxRef.current.state === "suspended") {
+      void ttsAudioCtxRef.current.resume().catch(() => {});
+    }
+    if (!ttsAnalyserRef.current) {
+      const analyser = ttsAudioCtxRef.current.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.2;
+      analyser.connect(ttsAudioCtxRef.current.destination);
+      ttsAnalyserRef.current = analyser;
+      ttsTimeDataRef.current = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+      ttsFreqDataRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+    }
+    return ttsAudioCtxRef.current;
+  }, []);
+
+  const getTtsLevel = useCallback((): number => {
+    if (!isSpeakingTtsRef.current) return 0;
+    const analyser = ttsAnalyserRef.current;
+    const data = ttsTimeDataRef.current;
+    if (analyser && data && ttsSourceRef.current) {
+      analyser.getByteTimeDomainData(data);
+      let sumSq = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i]! - 128) / 128;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / data.length);
+      return Math.min(1, rms * 4.2);
+    }
+    // Fallback for HTMLAudioElement path
+    return mouthOpen;
+  }, [mouthOpen]);
+
+  const getMicLevel = useCallback((): number => {
+    return micLevelRef.current;
+  }, []);
+
+  const getVoicePhase = useCallback(() => {
+    return turnGuardRef.current.phase;
+  }, []);
+
+  const getTtsBands = useCallback((): { low: number; high: number } => {
+    if (!isSpeakingTtsRef.current) return { low: 0, high: 0 };
+    const analyser = ttsAnalyserRef.current;
+    const freq = ttsFreqDataRef.current;
+    const ctx = ttsAudioCtxRef.current;
+    if (!analyser || !freq || !ctx || !ttsSourceRef.current) {
+      const lv = getTtsLevel();
+      return { low: lv, high: lv * 0.72 };
+    }
+    analyser.getByteFrequencyData(freq);
+    const binHz = ctx.sampleRate / analyser.fftSize;
+    const lowStart = Math.max(0, Math.floor(300 / binHz));
+    const lowEnd = Math.min(freq.length - 1, Math.ceil(1200 / binHz));
+    const highEnd = Math.min(freq.length - 1, Math.ceil(3400 / binHz));
+    let lowSum = 0;
+    let lowCount = 0;
+    let highSum = 0;
+    let highCount = 0;
+    for (let i = lowStart; i <= highEnd; i++) {
+      if (i <= lowEnd) {
+        lowSum += freq[i]!;
+        lowCount += 1;
+      } else {
+        highSum += freq[i]!;
+        highCount += 1;
+      }
+    }
+    const low = lowCount > 0 ? Math.min(1, (lowSum / lowCount / 255) * 2.1) : 0;
+    const high = highCount > 0 ? Math.min(1, (highSum / highCount / 255) * 2.4) : 0;
+    return { low, high };
+  }, [getTtsLevel]);
+
   const primeAudioElement = useCallback(() => {
+    ensureTtsAudioContext();
     if (audioUnlockedRef.current) return;
     const el = audioRef.current;
     if (!el || isSpeakingTtsRef.current) return;
@@ -302,19 +562,103 @@ export function useMascotSession() {
     } catch {
       audioUnlockedRef.current = false;
     }
-  }, []);
+  }, [ensureTtsAudioContext]);
 
   const playBlobWithLipSync = useCallback(
     async (blob: Blob, signal: AbortSignal, genId?: number): Promise<void> => {
-      const el = audioRef.current;
       if (
-        !el ||
         signal.aborted ||
         useMascotStore.getState().isMuted ||
         (genId !== undefined && !turnGuardRef.current.canPlayTts(genId))
       ) {
         return;
       }
+
+      // Priority 1: Unlocked AudioContext + AnalyserNode (instant < 5ms stop + real 60 FPS RMS!)
+      const audioCtx = ensureTtsAudioContext();
+      const analyser = ttsAnalyserRef.current;
+      if (audioCtx && audioCtx.state === "suspended") {
+        await Promise.race([
+          audioCtx.resume().catch(() => {}),
+          new Promise<void>((r) => window.setTimeout(r, 150)),
+        ]);
+      }
+      if (audioCtx && analyser && audioCtx.state === "running") {
+        try {
+          const arrayBuf = await blob.arrayBuffer();
+          if (signal.aborted || (genId !== undefined && !turnGuardRef.current.canPlayTts(genId))) {
+            return;
+          }
+          const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+          if (signal.aborted || (genId !== undefined && !turnGuardRef.current.canPlayTts(genId))) {
+            return;
+          }
+          const source = audioCtx.createBufferSource();
+          source.buffer = decoded;
+          source.connect(analyser);
+          ttsSourceRef.current = source;
+
+          isSpeakingTtsRef.current = true;
+          isAudioActuallyPlayingRef.current = true;
+          turnGuardRef.current.setPhase("speaking");
+          bargeInDetectorRef.current.armPlayback(Date.now());
+          useMascotStore.getState().setSpeaking(true);
+
+          await new Promise<void>((resolvePlay) => {
+            let settled = false;
+            let watchdog: number | null = null;
+            const finish = (naturalEnd: boolean) => {
+              if (settled) return;
+              settled = true;
+              isAudioActuallyPlayingRef.current = false;
+              if (watchdog !== null) {
+                window.clearTimeout(watchdog);
+                watchdog = null;
+              }
+              signal.removeEventListener("abort", onAbort);
+              if (ttsSourceRef.current === source) {
+                try {
+                  source.onended = null;
+                  source.disconnect();
+                } catch {
+                  // ignore
+                }
+                ttsSourceRef.current = null;
+              }
+              if (naturalEnd) {
+                bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
+              }
+              resolvePlay();
+            };
+            const onAbort = () => {
+              try {
+                source.stop();
+              } catch {
+                // ignore
+              }
+              finish(false);
+            };
+            source.onended = () => finish(true);
+            watchdog = window.setTimeout(() => {
+              try {
+                source.stop();
+              } catch {
+                // ignore
+              }
+              finish(false);
+            }, PLAYBACK_WATCHDOG_MS);
+            signal.addEventListener("abort", onAbort, { once: true });
+            source.start(0);
+          });
+          return;
+        } catch {
+          // Fall through cleanly to HTMLAudioElement fallback if decodeAudioData fails
+        }
+      }
+
+      // Fallback: HTMLAudioElement playback (preserved for older Safari/edge cases)
+      const el = audioRef.current;
+      if (!el || signal.aborted) return;
 
       const prevUrl = audioUrlRef.current;
       const url = URL.createObjectURL(blob);
@@ -329,6 +673,7 @@ export function useMascotSession() {
       }
 
       isSpeakingTtsRef.current = true;
+      isAudioActuallyPlayingRef.current = true;
       turnGuardRef.current.setPhase("speaking");
       bargeInDetectorRef.current.armPlayback(Date.now());
       useMascotStore.getState().setSpeaking(true);
@@ -339,6 +684,7 @@ export function useMascotSession() {
         const finish = (naturalEnd: boolean) => {
           if (settled) return;
           settled = true;
+          isAudioActuallyPlayingRef.current = false;
           if (watchdog !== null) {
             window.clearTimeout(watchdog);
             watchdog = null;
@@ -389,7 +735,7 @@ export function useMascotSession() {
           });
       });
     },
-    [attachAudioBlob, stopLipSync]
+    [attachAudioBlob, ensureTtsAudioContext, stopLipSync]
   );
 
   const speakHindi = useCallback(
@@ -427,9 +773,15 @@ export function useMascotSession() {
 
       isSpeakingTtsRef.current = true;
       turnGuardRef.current.setPhase("speaking");
+      bargeInDetectorRef.current.armPlayback(Date.now());
       useMascotStore.getState().setSpeaking(true);
 
       try {
+        // If Sarvam TTS is in 402 quota cooldown, speak immediately via browser fallback (zero 402 spam!)
+        if (Date.now() < ttsQuotaCooldownUntilRef.current) {
+          await speakBrowserFallback(trimmed, abortCtrl.signal);
+          return;
+        }
         // Attach .catch immediately so aborting mid-playback never raises an unhandled AbortError
         const chunkPromises = chunks.map((chunk) =>
           fetchTtsBlob(chunk, abortCtrl.signal).catch((err) => {
@@ -440,6 +792,10 @@ export function useMascotSession() {
           })
         );
         const firstBlob = await chunkPromises[0];
+        if (!firstBlob && Date.now() < ttsQuotaCooldownUntilRef.current && !abortCtrl.signal.aborted) {
+          await speakBrowserFallback(trimmed, abortCtrl.signal);
+          return;
+        }
         if (
           !abortCtrl.signal.aborted &&
           turnGuardRef.current.canPlayTts(genId) &&
@@ -481,7 +837,7 @@ export function useMascotSession() {
         }
       }
     },
-    [fetchTtsBlob, playBlobWithLipSync]
+    [fetchTtsBlob, playBlobWithLipSync, speakBrowserFallback]
   );
 
   const loadDynamicInitialChips = useCallback(async () => {
@@ -553,6 +909,43 @@ export function useMascotSession() {
       const clean = transcript.trim();
       if (!clean) return;
 
+      // Buttonless voice sleep command ("bye", "band kar do", "sleep", "अलविदा")
+      if (SLEEP_VOICE_REGEX.test(clean) && !useMascotStore.getState().isSubmittingOrder) {
+        await sleepMascot(true);
+        return;
+      }
+
+      // Buttonless voice GPS detection when Delivery is active and coordinates are missing
+      const preMascot = useMascotStore.getState();
+      const preLoc = useLocationStore.getState();
+      const askedForGpsEarlier = /gps|लोकेशन|location/i.test(preMascot.mascotReply);
+      if (
+        preMascot.orderType === "DELIVERY" &&
+        !preLoc.coordinates &&
+        (DETECT_GPS_VOICE_REGEX.test(clean) || (askedForGpsEarlier && AFFIRMATIVE_GPS_REGEX.test(clean)))
+      ) {
+        stopTts();
+        preMascot.setMood("thinking");
+        await preLoc.detectLocation();
+        const updatedLoc = useLocationStore.getState();
+        if (updatedLoc.coordinates) {
+          if (updatedLoc.address) {
+            useMascotStore.getState().setDeliveryAddress(updatedLoc.address);
+          }
+          await refreshDeliveryFeeFromLocation("DELIVERY");
+          await runChatTurn(
+            updatedLoc.address ? `Mera delivery address ${updatedLoc.address}` : "GPS location mil gayi",
+            {
+              orderType: "DELIVERY",
+              deliveryAddress: updatedLoc.address || undefined,
+              hasDeliveryGps: true,
+              inputSource: overrides?.inputSource ?? "voice",
+            }
+          );
+          return;
+        }
+      }
+
       stopTts();
       bumpInactivityTimer();
 
@@ -585,6 +978,7 @@ export function useMascotSession() {
         ""
       ).trim();
       const effectiveGps = overrides?.hasDeliveryGps ?? Boolean(locationState.coordinates);
+      const effectiveCoords = locationState.coordinates ?? undefined;
 
       const genId = turnGenerationIdRef.current;
       const chatAbort = new AbortController();
@@ -604,6 +998,9 @@ export function useMascotSession() {
             ...(mascot.customizationQueue.length > 0
               ? { customizationQueue: mascot.customizationQueue }
               : {}),
+            ...(mascot.categoryPickers.length > 0
+              ? { categoryPickers: mascot.categoryPickers }
+              : {}),
             ...(mascot.workingMemory ? { workingMemory: mascot.workingMemory } : {}),
             ...(mascot.checkoutFlow ? { checkoutFlow: mascot.checkoutFlow } : {}),
             customerContext: {
@@ -612,6 +1009,7 @@ export function useMascotSession() {
               ...(effectiveAddress ? { deliveryAddress: effectiveAddress } : {}),
               ...(effectiveOrderType ? { orderType: effectiveOrderType } : {}),
               hasDeliveryGps: effectiveGps,
+              ...(effectiveCoords ? { coordinates: effectiveCoords } : {}),
               currentPage: pathname || "/",
               hasSeenSummary: overrides?.hasSeenSummary ?? mascot.hasSeenSummary,
             },
@@ -640,249 +1038,7 @@ export function useMascotSession() {
           message?: string;
         };
 
-        if (!res.ok) {
-          const code = (data.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
-          // Avoid repeating the exact same English error text in both bubble & banner
-          const bubbleText =
-            code === "GEMINI_RATE_LIMITED"
-              ? "अभी थोड़ी देर रुककर दोबारा बोलें जी — या नीचे बटन दबाएं!"
-              : "अभी थोड़ी दिक्कत आ रही है — नीचे बटन से ऑर्डर पूरा कर सकते हैं।";
-          const bannerText =
-            data.message ||
-            (code === "GEMINI_RATE_LIMITED"
-              ? "Gemini API rate limit hit (429). Wait a few seconds and tap Retry."
-              : code);
-          mascot.setMood("error_offline");
-          mascot.setError(code, bannerText);
-          mascot.setMascotReply(bubbleText);
-          if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
-          return;
-        }
-
-        const replyHindi = data.replyTextHindi ?? data.displayText ?? "";
-        const displayText = data.displayText ?? replyHindi;
-
-        mascot.setMascotReply(displayText);
-        mascot.appendHistory(clean, displayText);
-        if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
-        if (data.confirmationToken) mascot.setConfirmationToken(data.confirmationToken);
-        if (data.customizationQueue) {
-          let nextQueue = data.customizationQueue;
-          // Belt-and-suspenders: if removeFromCart / replaceCartItem removed a cart item on this turn,
-          // strip its matching green "completed" card immediately so it can NEVER linger!
-          const preCartItems = useCartStore.getState().items;
-          const removedIds = new Set<string>();
-          for (const tc of data.toolCalls ?? []) {
-            if (tc.name === "removeFromCart") {
-              const found = preCartItems.find((i) => i.id === tc.args.cartItemId);
-              if (found) removedIds.add(found.menuItemId);
-            } else if (tc.name === "replaceCartItem") {
-              const found = preCartItems.find((i) => i.id === tc.args.oldCartItemId);
-              if (found) removedIds.add(found.menuItemId);
-            }
-          }
-          if (removedIds.size > 0 && nextQueue.length > 0) {
-            nextQueue = nextQueue.filter((q) => {
-              if (q.status === "completed" && removedIds.has(q.menuItemId)) {
-                removedIds.delete(q.menuItemId);
-                return false;
-              }
-              return true;
-            });
-          }
-          // Belt-and-suspenders: keep card add-ons & price in sync on modifyCartItemAddOns
-          // so a removed topping (e.g. Jalapeno) NEVER stays shown on a card!
-          const modifyCalls = (data.toolCalls ?? []).filter(
-            (tc): tc is Extract<typeof tc, { name: "modifyCartItemAddOns" }> =>
-              tc.name === "modifyCartItemAddOns"
-          );
-          if (modifyCalls.length > 0 && nextQueue.length > 0) {
-            nextQueue = nextQueue.map((card) => {
-              const matching = modifyCalls.filter((mc) => {
-                if (mc.args.menuItemId && mc.args.menuItemId === card.menuItemId) return true;
-                const line = mc.args.cartItemId
-                  ? preCartItems.find((i) => i.id === mc.args.cartItemId)
-                  : undefined;
-                return Boolean(line && line.menuItemId === card.menuItemId);
-              });
-              if (matching.length === 0) return card;
-              let updatedAddOns = [...card.selectedAddOns];
-              for (const mc of matching) {
-                for (const op of mc.args.operations) {
-                  const idx = updatedAddOns.findIndex((a) => a.addOnId === op.addOnId);
-                  if (op.action === "remove") {
-                    if (idx >= 0) {
-                      const rem =
-                        op.quantity !== undefined
-                          ? updatedAddOns[idx]!.quantity - op.quantity
-                          : 0;
-                      if (rem <= 0) updatedAddOns.splice(idx, 1);
-                      else {
-                        updatedAddOns[idx] = {
-                          ...updatedAddOns[idx]!,
-                          quantity: rem,
-                          lineTotal: updatedAddOns[idx]!.unitPrice * rem,
-                        };
-                      }
-                    }
-                  } else if (op.action === "add") {
-                    const addQty = Math.max(1, op.quantity ?? 1);
-                    if (idx >= 0) {
-                      const qty = Math.min(5, updatedAddOns[idx]!.quantity + addQty);
-                      updatedAddOns[idx] = {
-                        ...updatedAddOns[idx]!,
-                        quantity: qty,
-                        lineTotal: updatedAddOns[idx]!.unitPrice * qty,
-                      };
-                    } else if (op.name && typeof op.price === "number") {
-                      updatedAddOns.push({
-                        addOnId: op.addOnId,
-                        name: op.name,
-                        quantity: Math.min(5, addQty),
-                        unitPrice: op.price,
-                        lineTotal: op.price * Math.min(5, addQty),
-                      });
-                    }
-                  } else if (op.action === "set_quantity") {
-                    const qty = Math.min(5, Math.max(0, op.quantity ?? 0));
-                    if (qty === 0) {
-                      if (idx >= 0) updatedAddOns.splice(idx, 1);
-                    } else if (idx >= 0) {
-                      updatedAddOns[idx] = {
-                        ...updatedAddOns[idx]!,
-                        quantity: qty,
-                        lineTotal: updatedAddOns[idx]!.unitPrice * qty,
-                      };
-                    }
-                  }
-                }
-              }
-              const varPrice =
-                card.availableVariants.find((v) => v.id === card.selectedVariantId)?.fullPrice ??
-                card.authoritativeUnitPrice;
-              const addOnSum = updatedAddOns.reduce((s, a) => s + a.lineTotal, 0);
-              const unitPrice = varPrice + addOnSum;
-              return {
-                ...card,
-                selectedAddOns: updatedAddOns,
-                authoritativeUnitPrice: unitPrice,
-                authoritativeLineTotal: unitPrice * card.itemQuantity,
-              };
-            });
-          }
-          mascot.setCustomizationQueue(nextQueue);
-          if (nextQueue.length > 0 && typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
-          }
-        }
-        if (data.workingMemory) mascot.setWorkingMemory(data.workingMemory);
-        if (data.checkoutFlow) {
-          mascot.setCheckoutFlow(data.checkoutFlow);
-          if (data.checkoutFlow.paymentMethod) {
-            mascot.setPaymentMethod(data.checkoutFlow.paymentMethod);
-          }
-          if (data.checkoutFlow.orderTypeConfirmed && data.checkoutFlow.orderType) {
-            mascot.setOrderType(data.checkoutFlow.orderType);
-          }
-          if (!data.checkoutFlow.hasSeenSummary && !data.toolCalls?.some((t) => t.name === "showOrderSummary")) {
-            mascot.setShowSummaryCard(false);
-          }
-          // Collapse the full customer form once details are captured (payment step or summary)
-          // so the user sees the bot's payment question & a compact 1-line summary bar instead!
-          if (data.checkoutFlow.customerInfoCollected && !wantsCustomerModal) {
-            mascot.setShowCustomerForm(false);
-          }
-        }
-        const guardrailHdr = res.headers.get("x-mascot-validation-error");
-        mascot.appendMessage({
-          id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          role: "assistant",
-          text: displayText,
-          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          actionPills: formatToolCallsAsActionPills(
-            data.toolCalls ?? [],
-            data.workingMemory?.lastCartMutation?.oldItemName
-          ),
-          ...(guardrailHdr ? { guardrailNotice: guardrailHdr } : {}),
-        });
-        mascot.persistSessionToStorage();
-        if (typeof data.needsConfirmation === "boolean") {
-          mascot.setNeedsConfirmation(data.needsConfirmation);
-        }
-
-        if (wantsCustomerModal) {
-          const parsedFields = (requestedFieldsRaw ?? "name,phone")
-            .split(",")
-            .map((f) => f.trim())
-            .filter(
-              (f): f is CustomerFormField =>
-                f === "name" || f === "phone" || f === "address" || f === "gps"
-            );
-          mascot.setShowCustomerForm(
-            true,
-            parsedFields.length > 0 ? parsedFields : ["name", "phone"]
-          );
-        }
-
-        const bridgeResult = await executeMascotToolCalls(data.toolCalls ?? [], {
-          pathname: pathname || "/",
-          navigate: (url) => router.push(url),
-        });
-
-        if (bridgeResult.orderResult) {
-          if (bridgeResult.orderResult.submitted) {
-            mascot.setMood("order_confirmed");
-            if (bridgeResult.orderResult.dryRun && bridgeResult.orderResult.orderNumber) {
-              const msg = `आपका टेस्ट ऑर्डर ${bridgeResult.orderResult.orderNumber} तैयार है (DRY RUN — असली POS में नहीं गया)।`;
-              mascot.setMascotReply(msg);
-              await speakHindi(msg);
-              return;
-            }
-            return;
-          } else if (bridgeResult.orderResult.error) {
-            mascot.setMood("confused");
-            mascot.setError("ORDER_FAILED", bridgeResult.orderResult.error);
-            mascot.setMascotReply("कृपया ऊपर दी गई जानकारी चेक करके दोबारा कोशिश करें।");
-            return;
-          }
-        }
-
-        if (serverState === "ORDER_SUBMITTED") {
-          // Server-side dry-run completion returns X-Mascot-State: ORDER_SUBMITTED with toolCalls: []
-          const matchedOrder =
-            data.dryRunOrderNumber ||
-            displayText.match(/TEST-\d{6}\d+/i)?.[0] ||
-            "TEST-ORDER";
-          useCartStore.getState().clearCart();
-          mascot.setDryRunOrderNumber(matchedOrder);
-          mascot.setNeedsConfirmation(false);
-          mascot.setConfirmationToken(null);
-          mascot.setCustomizationQueue([]);
-          mascot.setShowCustomerForm(false);
-          mascot.setShowSummaryCard(false);
-          mascot.setMood("order_confirmed");
-          await speakHindi(replyHindi);
-          if (liveVoiceRef.current && mountedRef.current) {
-            useMascotStore.getState().setMood("listening");
-          }
-          return;
-        }
-
-        if (serverState === "FINAL_SUMMARY") {
-          mascot.setShowSummaryCard(true);
-          if (!wantsCustomerModal) {
-            mascot.setShowCustomerForm(false);
-          }
-        }
-
-        if (genId !== turnGenerationIdRef.current) return;
-        mascot.setMood(data.mood ?? "speaking");
-        await speakHindi(replyHindi, genId);
-
-        // Automatically reopen listening indicator when Live Voice mode is active
-        if (liveVoiceRef.current && mountedRef.current) {
-          useMascotStore.getState().setMood("listening");
-        }
+        await applyChatPayload(clean, res.ok, res.headers, data, genId, chatAbort.signal, false);
       } catch (err) {
         if (chatAbort.signal.aborted || genId !== turnGenerationIdRef.current) {
           return;
@@ -902,7 +1058,316 @@ export function useMascotSession() {
         }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [bumpInactivityTimer, pathname, router, speakHindi, stopTts]
+  );
+
+  const applyChatPayload = useCallback(
+    async (
+      clean: string,
+      isOk: boolean,
+      headers: Headers | VoiceTurnStreamHeaders,
+      data: Partial<MascotChatResponse> & { message?: string },
+      genId: number,
+      abortSignal: AbortSignal,
+      skipTtsPlayback: boolean
+    ): Promise<{ replyHindi: string; shouldSpeak: boolean }> => {
+      const mascot = useMascotStore.getState();
+      const serverState = data.state || getHeaderCaseInsensitive(headers, "x-mascot-state");
+      const serverSeen = getHeaderCaseInsensitive(headers, "x-mascot-has-seen-summary");
+      const serverPayment = getHeaderCaseInsensitive(headers, "x-mascot-payment-method");
+      const serverDryRun = getHeaderCaseInsensitive(headers, "x-mascot-dry-run");
+      const serverToken = getHeaderCaseInsensitive(headers, "x-mascot-confirmation-token");
+      const wantsCustomerModal =
+        getHeaderCaseInsensitive(headers, "x-mascot-request-customer-modal") === "true";
+      const requestedFieldsRaw = getHeaderCaseInsensitive(headers, "x-mascot-customer-fields");
+
+      if (serverState) mascot.setMachineState(serverState);
+      if (serverSeen !== null) mascot.setHasSeenSummary(serverSeen === "true");
+      if (serverPayment) mascot.setPaymentMethod(serverPayment);
+      if (serverDryRun !== null) mascot.setIsDryRun(serverDryRun !== "false");
+      if (serverToken) mascot.setConfirmationToken(serverToken);
+
+      if (!isOk) {
+        const code = (data.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
+        const bubbleText =
+          code === "GEMINI_RATE_LIMITED"
+            ? "अभी थोड़ी देर रुककर दोबारा बोलें जी — या नीचे बटन दबाएं!"
+            : "अभी थोड़ी दिक्कत आ रही है — नीचे बटन से ऑर्डर पूरा कर सकते हैं।";
+        const bannerText =
+          data.message ||
+          (code === "GEMINI_RATE_LIMITED"
+            ? "Gemini API rate limit hit (429). Wait a few seconds and tap Retry."
+            : code);
+        mascot.setMood("error_offline");
+        mascot.setError(code, bannerText);
+        mascot.setMascotReply(bubbleText);
+        if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
+        return { replyHindi: "", shouldSpeak: false };
+      }
+
+      const replyHindi = data.replyTextHindi ?? data.displayText ?? "";
+      const displayText = data.displayText ?? replyHindi;
+
+      mascot.setMascotReply(displayText);
+      mascot.appendHistory(clean, displayText);
+      if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
+      if (data.confirmationToken) mascot.setConfirmationToken(data.confirmationToken);
+      if (data.customizationQueue) {
+        let nextQueue = data.customizationQueue;
+        const preCartItems = useCartStore.getState().items;
+        const removedIds = new Set<string>();
+        for (const tc of data.toolCalls ?? []) {
+          if (tc.name === "removeFromCart") {
+            const found = preCartItems.find((i) => i.id === tc.args.cartItemId);
+            if (found) removedIds.add(found.menuItemId);
+          } else if (tc.name === "replaceCartItem") {
+            const found = preCartItems.find((i) => i.id === tc.args.oldCartItemId);
+            if (found) removedIds.add(found.menuItemId);
+          }
+        }
+        if (removedIds.size > 0 && nextQueue.length > 0) {
+          nextQueue = nextQueue.filter((q) => {
+            if (q.status === "completed" && removedIds.has(q.menuItemId)) {
+              removedIds.delete(q.menuItemId);
+              return false;
+            }
+            return true;
+          });
+        }
+        const modifyCalls = (data.toolCalls ?? []).filter(
+          (tc): tc is Extract<typeof tc, { name: "modifyCartItemAddOns" }> =>
+            tc.name === "modifyCartItemAddOns"
+        );
+        if (modifyCalls.length > 0 && nextQueue.length > 0) {
+          nextQueue = nextQueue.map((card) => {
+            const matching = modifyCalls.filter((mc) => {
+              if (mc.args.menuItemId && mc.args.menuItemId === card.menuItemId) return true;
+              const line = mc.args.cartItemId
+                ? preCartItems.find((i) => i.id === mc.args.cartItemId)
+                : undefined;
+              return Boolean(line && line.menuItemId === card.menuItemId);
+            });
+            if (matching.length === 0) return card;
+            const updatedAddOns = [...card.selectedAddOns];
+            for (const mc of matching) {
+              for (const op of mc.args.operations) {
+                const idx = updatedAddOns.findIndex((a) => a.addOnId === op.addOnId);
+                if (op.action === "remove") {
+                  if (idx >= 0) {
+                    const rem =
+                      op.quantity !== undefined
+                        ? updatedAddOns[idx]!.quantity - op.quantity
+                        : 0;
+                    if (rem <= 0) updatedAddOns.splice(idx, 1);
+                    else {
+                      updatedAddOns[idx] = {
+                        ...updatedAddOns[idx]!,
+                        quantity: rem,
+                        lineTotal: updatedAddOns[idx]!.unitPrice * rem,
+                      };
+                    }
+                  }
+                } else if (op.action === "add") {
+                  const addQty = Math.max(1, op.quantity ?? 1);
+                  if (idx >= 0) {
+                    const qty = Math.min(5, updatedAddOns[idx]!.quantity + addQty);
+                    updatedAddOns[idx] = {
+                      ...updatedAddOns[idx]!,
+                      quantity: qty,
+                      lineTotal: updatedAddOns[idx]!.unitPrice * qty,
+                    };
+                  } else if (op.name && typeof op.price === "number") {
+                    updatedAddOns.push({
+                      addOnId: op.addOnId,
+                      name: op.name,
+                      quantity: Math.min(5, addQty),
+                      unitPrice: op.price,
+                      lineTotal: op.price * Math.min(5, addQty),
+                    });
+                  }
+                } else if (op.action === "set_quantity") {
+                  const qty = Math.min(5, Math.max(0, op.quantity ?? 0));
+                  if (qty === 0) {
+                    if (idx >= 0) updatedAddOns.splice(idx, 1);
+                  } else if (idx >= 0) {
+                    updatedAddOns[idx] = {
+                      ...updatedAddOns[idx]!,
+                      quantity: qty,
+                      lineTotal: updatedAddOns[idx]!.unitPrice * qty,
+                    };
+                  }
+                }
+              }
+            }
+            const varPrice =
+              card.availableVariants.find((v) => v.id === card.selectedVariantId)?.fullPrice ??
+              card.authoritativeUnitPrice;
+            const addOnSum = updatedAddOns.reduce((s, a) => s + a.lineTotal, 0);
+            const unitPrice = varPrice + addOnSum;
+            return {
+              ...card,
+              selectedAddOns: updatedAddOns,
+              authoritativeUnitPrice: unitPrice,
+              authoritativeLineTotal: unitPrice * card.itemQuantity,
+            };
+          });
+        }
+        mascot.setCustomizationQueue(nextQueue);
+        if (nextQueue.length > 0 && typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
+        }
+      }
+      if (Array.isArray(data.categoryPickers)) {
+        mascot.setCategoryPickers(data.categoryPickers);
+      }
+      if (data.workingMemory) mascot.setWorkingMemory(data.workingMemory);
+      if (data.checkoutFlow) {
+        mascot.setCheckoutFlow(data.checkoutFlow);
+        if (data.checkoutFlow.paymentMethod) {
+          mascot.setPaymentMethod(data.checkoutFlow.paymentMethod);
+        }
+        if (data.checkoutFlow.orderTypeConfirmed && data.checkoutFlow.orderType) {
+          mascot.setOrderType(data.checkoutFlow.orderType);
+        }
+        if (
+          !data.checkoutFlow.hasSeenSummary &&
+          !data.toolCalls?.some((t) => t.name === "showOrderSummary")
+        ) {
+          mascot.setShowSummaryCard(false);
+        }
+        if (
+          data.checkoutFlow.customerInfoCollected &&
+          data.checkoutFlow.paymentMethodConfirmed &&
+          !wantsCustomerModal
+        ) {
+          mascot.setShowCustomerForm(false);
+        } else if (
+          data.checkoutFlow.inCheckout &&
+          !data.checkoutFlow.hasSeenSummary &&
+          (!data.checkoutFlow.orderTypeConfirmed ||
+            !data.checkoutFlow.customerInfoCollected ||
+            !data.checkoutFlow.paymentMethodConfirmed)
+        ) {
+          mascot.setShowCustomerForm(true);
+        }
+      }
+      // Synchronous Event-2 stage switch BEFORE awaiting tool execution or TTS audio
+      const hasOpenCartCall = (data.toolCalls ?? []).some((t) => t.name === "openCart");
+      const hasCloseCartCall = (data.toolCalls ?? []).some((t) => t.name === "closeCart");
+      const hasClearCartCall = (data.toolCalls ?? []).some((t) => t.name === "clearCart");
+      if (hasClearCartCall || hasCloseCartCall) {
+        mascot.closeCartView();
+        if (hasClearCartCall) {
+          mascot.setShowCustomerForm(false);
+          mascot.setShowSummaryCard(false);
+        }
+      } else if (hasOpenCartCall || serverState === "VIEWING_CART") {
+        mascot.openCartView();
+      } else if (
+        serverState === "CHECKOUT_TYPE" ||
+        serverState === "COLLECT_CUSTOMER_INFO" ||
+        serverState === "CHECKOUT_PAYMENT"
+      ) {
+        mascot.closeCartView();
+        mascot.setShowCustomerForm(true);
+      }
+      const guardrailHdr = getHeaderCaseInsensitive(headers, "x-mascot-validation-error");
+      mascot.appendMessage({
+        id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: "assistant",
+        text: displayText,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        actionPills: formatToolCallsAsActionPills(
+          data.toolCalls ?? [],
+          data.workingMemory?.lastCartMutation?.oldItemName
+        ),
+        ...(guardrailHdr ? { guardrailNotice: guardrailHdr } : {}),
+      });
+      mascot.persistSessionToStorage();
+      if (typeof data.needsConfirmation === "boolean") {
+        mascot.setNeedsConfirmation(data.needsConfirmation);
+      }
+
+      if (wantsCustomerModal) {
+        const parsedFields = (requestedFieldsRaw ?? "name,phone")
+          .split(",")
+          .map((f) => f.trim())
+          .filter(
+            (f): f is CustomerFormField =>
+              f === "name" || f === "phone" || f === "address" || f === "gps"
+          );
+        mascot.setShowCustomerForm(
+          true,
+          parsedFields.length > 0 ? parsedFields : ["name", "phone"]
+        );
+      }
+
+      const bridgeResult = await executeMascotToolCalls(data.toolCalls ?? [], {
+        pathname: pathname || "/",
+        navigate: (url) => router.push(url),
+      });
+
+      if (bridgeResult.orderResult) {
+        if (bridgeResult.orderResult.submitted) {
+          mascot.setMood("order_confirmed");
+          if (bridgeResult.orderResult.dryRun && bridgeResult.orderResult.orderNumber) {
+            const msg = `आपका टेस्ट ऑर्डर ${bridgeResult.orderResult.orderNumber} तैयार है (DRY RUN — असली POS में नहीं गया)।`;
+            mascot.setMascotReply(msg);
+            if (!skipTtsPlayback) await speakHindi(msg);
+            return { replyHindi: msg, shouldSpeak: true };
+          }
+          return { replyHindi: "", shouldSpeak: false };
+        } else if (bridgeResult.orderResult.error) {
+          mascot.setMood("confused");
+          mascot.setError("ORDER_FAILED", bridgeResult.orderResult.error);
+          mascot.setMascotReply("कृपया ऊपर दी गई जानकारी चेक करके दोबारा कोशिश करें।");
+          return { replyHindi: "", shouldSpeak: false };
+        }
+      }
+
+      if (serverState === "ORDER_SUBMITTED") {
+        const matchedOrder =
+          data.dryRunOrderNumber ||
+          displayText.match(/TEST-\d{6}\d+/i)?.[0] ||
+          "TEST-ORDER";
+        useCartStore.getState().clearCart();
+        mascot.setDryRunOrderNumber(matchedOrder);
+        mascot.setNeedsConfirmation(false);
+        mascot.setConfirmationToken(null);
+        mascot.setCustomizationQueue([]);
+        mascot.setShowCustomerForm(false);
+        mascot.setShowSummaryCard(false);
+        mascot.setMood("order_confirmed");
+        if (!skipTtsPlayback) {
+          await speakHindi(replyHindi);
+          if (liveVoiceRef.current && mountedRef.current) {
+            useMascotStore.getState().setMood("listening");
+          }
+        }
+        return { replyHindi, shouldSpeak: true };
+      }
+
+      if (serverState === "FINAL_SUMMARY") {
+        mascot.setShowSummaryCard(true);
+        if (!wantsCustomerModal) {
+          mascot.setShowCustomerForm(false);
+        }
+      }
+
+      if (genId !== turnGenerationIdRef.current || abortSignal.aborted) {
+        return { replyHindi: "", shouldSpeak: false };
+      }
+      mascot.setMood(data.mood ?? "speaking");
+      if (!skipTtsPlayback) {
+        await speakHindi(replyHindi, genId);
+        if (liveVoiceRef.current && mountedRef.current) {
+          useMascotStore.getState().setMood("listening");
+        }
+      }
+      return { replyHindi, shouldSpeak: Boolean(replyHindi) };
+    },
+    [pathname, router, speakHindi]
   );
 
   const transcribeAndRespond = useCallback(
@@ -915,20 +1380,119 @@ export function useMascotSession() {
             ? "wav"
             : "webm";
 
+      const mascot = useMascotStore.getState();
+      const cartItems = useCartStore.getState().items;
+      const locationState = useLocationStore.getState();
+      const effectiveOrderType = mascot.orderType;
+      const effectiveName = mascot.customerName.trim();
+      const effectivePhone = mascot.customerPhone.trim();
+      const effectiveAddress = (mascot.deliveryAddress || locationState.address || "").trim();
+      const effectiveGps = Boolean(locationState.coordinates);
+      const effectiveCoords = locationState.coordinates ?? undefined;
+
+      const metadata = {
+        sessionId: mascot.sessionId,
+        inputSource: "voice",
+        history: mascot.history.slice(-12),
+        cartSnapshot: cartItemsToMascotSnapshot(cartItems),
+        ...(mascot.confirmationToken ? { confirmationToken: mascot.confirmationToken } : {}),
+        ...(mascot.customizationQueue.length > 0
+          ? { customizationQueue: mascot.customizationQueue }
+          : {}),
+        ...(mascot.categoryPickers.length > 0
+          ? { categoryPickers: mascot.categoryPickers }
+          : {}),
+        ...(mascot.workingMemory ? { workingMemory: mascot.workingMemory } : {}),
+        ...(mascot.checkoutFlow ? { checkoutFlow: mascot.checkoutFlow } : {}),
+        customerContext: {
+          ...(effectiveName ? { savedName: mascot.savedName || effectiveName, name: effectiveName } : {}),
+          ...(effectivePhone ? { phone: effectivePhone } : {}),
+          ...(effectiveAddress ? { deliveryAddress: effectiveAddress } : {}),
+          ...(effectiveOrderType ? { orderType: effectiveOrderType } : {}),
+          hasDeliveryGps: effectiveGps,
+          ...(effectiveCoords ? { coordinates: effectiveCoords } : {}),
+          currentPage: pathname || "/",
+          hasSeenSummary: mascot.hasSeenSummary,
+        },
+        ...(mascot.isMuted ? { skipTts: true } : {}),
+      };
+
+      const genId = turnGenerationIdRef.current;
+      const vtAbort = new AbortController();
+      voiceTurnAbortRef.current = vtAbort;
+
       isBusyRef.current = true;
-      useMascotStore.getState().setBusy(true);
-      useMascotStore.getState().setMood("thinking");
+      mascot.setBusy(true);
+      mascot.setMood("thinking");
+
+      const handleEmptyStt = () => {
+        consecutiveEmptySttRef.current += 1;
+        if (liveVoiceRef.current) {
+          useMascotStore.getState().setMood("listening");
+          if (consecutiveEmptySttRef.current >= 2) {
+            useMascotStore.getState().setMascotReply(
+              "आवाज़ थोड़ी धीमी आई — थोड़ा पास से बोलिए या नीचे टाइप करें।"
+            );
+          }
+        } else {
+          useMascotStore.getState().setMood("confused");
+          useMascotStore.getState().setMascotReply(
+            "शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।"
+          );
+        }
+      };
 
       try {
         const fd = new FormData();
         fd.append("audio", blob, `voice.${ext}`);
         fd.append("durationMs", String(Math.round(durationMs)));
-        const sttRes = await fetch("/api/mascot/stt", { method: "POST", body: fd });
-        const sttData = (await sttRes.json()) as MascotSttResponse & { message?: string };
+        fd.append("metadata", JSON.stringify(metadata));
 
-        if (!sttRes.ok) {
-          const code = (sttData.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
-          useMascotStore.getState().setError(code, sttData.message || code);
+        // ── Primary Single-Hop Streaming Path: POST /api/mascot/voice-turn ──
+        console.info("[PizzoVoice] uploading utterance", { bytes: blob.size, durationMs: Math.round(durationMs) });
+        const vtRes = await fetch("/api/mascot/voice-turn", {
+          method: "POST",
+          body: fd,
+          signal: vtAbort.signal,
+        });
+
+        // Graceful fallback to legacy 3-hop (/stt -> /chat -> /tts) if voice-turn isn't served
+        if (vtRes.status === 404 || vtRes.status === 405 || !vtRes.body) {
+          const legacyFd = new FormData();
+          legacyFd.append("audio", blob, `voice.${ext}`);
+          legacyFd.append("durationMs", String(Math.round(durationMs)));
+          const sttRes = await fetch("/api/mascot/stt", {
+            method: "POST",
+            body: legacyFd,
+            signal: vtAbort.signal,
+          });
+          const sttData = (await sttRes.json()) as MascotSttResponse & { message?: string };
+          if (!sttRes.ok) {
+            const code = (sttData.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
+            useMascotStore.getState().setError(code, sttData.message || code);
+            useMascotStore.getState().setMood("error_offline");
+            useMascotStore.getState().setMascotReply(
+              "आवाज़ पहचानने में दिक्कत आई — कृपया दोबारा बोलें या टाइप करें।"
+            );
+            return;
+          }
+          if (sttData.empty || !sttData.transcript?.trim()) {
+            handleEmptyStt();
+            return;
+          }
+          consecutiveEmptySttRef.current = 0;
+          isBusyRef.current = false;
+          await runChatTurn(sttData.transcript);
+          return;
+        }
+
+        if (!vtRes.ok) {
+          const errData = (await vtRes.json().catch(() => ({}))) as {
+            errorCode?: MascotErrorCode;
+            message?: string;
+          };
+          const code = (errData.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
+          useMascotStore.getState().setError(code, errData.message || code);
           useMascotStore.getState().setMood("error_offline");
           useMascotStore.getState().setMascotReply(
             "आवाज़ पहचानने में दिक्कत आई — कृपया दोबारा बोलें या टाइप करें।"
@@ -936,47 +1500,197 @@ export function useMascotSession() {
           return;
         }
 
-        if (sttData.empty || !sttData.transcript?.trim()) {
-          consecutiveEmptySttRef.current += 1;
-          if (liveVoiceRef.current) {
-            useMascotStore.getState().setMood("listening");
-            if (consecutiveEmptySttRef.current >= 2) {
-              useMascotStore.getState().setMascotReply(
-                "आवाज़ थोड़ी धीमी आई — थोड़ा पास से बोलिए या नीचे टाइप करें।"
-              );
+        // Read NDJSON stream line-by-line so UI/3D updates IMMEDIATELY on `chat` before `audio` arrives!
+        const reader = vtRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let activeTranscript = "";
+        let chatHandled = false;
+        let receivedAudioChunks = 0;
+        let chatShouldSpeak = false;
+        let chatReplyHindi = "";
+        let abortedBySpecialCommand = false;
+        let audioPlaybackChain = Promise.resolve();
+
+        const processLine = async (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line || vtAbort.signal.aborted || genId !== turnGenerationIdRef.current) return;
+          const ev = JSON.parse(line) as Record<string, unknown>;
+          const evType = ev.type;
+
+          if (evType === "empty") {
+            handleEmptyStt();
+            return;
+          }
+
+          if (evType === "transcript" && typeof ev.transcript === "string") {
+            const clean = ev.transcript.trim();
+            console.info("[PizzoVoice] transcript", clean);
+            consecutiveEmptySttRef.current = 0;
+            activeTranscript = clean;
+
+            if (SLEEP_VOICE_CHECK_REGEX.test(clean) && !useMascotStore.getState().isSubmittingOrder) {
+              abortedBySpecialCommand = true;
+              vtAbort.abort();
+              isBusyRef.current = false;
+              useMascotStore.getState().setBusy(false);
+              await sleepMascotRef.current(true);
+              return;
             }
-          } else {
-            useMascotStore.getState().setMood("confused");
+
+            const curMascot = useMascotStore.getState();
+            curMascot.setError(null, null);
+            curMascot.setUserTranscript(clean);
+            curMascot.setLastUserTranscript(clean);
+            curMascot.appendMessage({
+              id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              role: "user",
+              text: clean,
+              timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+              inputSource: "voice",
+            });
+            bumpInactivityTimer();
+            return;
+          }
+
+          if (evType === "chat") {
+            if (abortedBySpecialCommand) return;
+            chatHandled = true;
+            const status = typeof ev.status === "number" ? ev.status : 200;
+            const headers = (ev.headers && typeof ev.headers === "object"
+              ? ev.headers
+              : {}) as VoiceTurnStreamHeaders;
+            const payload = (ev.payload && typeof ev.payload === "object"
+              ? ev.payload
+              : {}) as Partial<MascotChatResponse> & { message?: string };
+            console.info("[PizzoVoice] chat", { status, state: payload.state, tools: (payload.toolCalls ?? []).map((t) => t.name) });
+
+            const outcome = await applyChatPayload(
+              activeTranscript,
+              status >= 200 && status < 300,
+              headers,
+              payload,
+              genId,
+              vtAbort.signal,
+              true
+            );
+            chatShouldSpeak = outcome.shouldSpeak;
+            chatReplyHindi = outcome.replyHindi;
+            return;
+          }
+
+          if (evType === "audio" && typeof ev.base64 === "string" && !abortedBySpecialCommand) {
+            if (useMascotStore.getState().isMuted) return;
+            if (
+              isRecordingUtteranceRef.current ||
+              useMascotStore.getState().isUserSpeaking ||
+              turnGuardRef.current.phase === "user_speaking"
+            ) {
+              return;
+            }
+            receivedAudioChunks += 1;
+            const mime = typeof ev.mimeType === "string" ? ev.mimeType : "audio/mpeg";
+            const audioBlob = decodeBase64ToBlob(ev.base64, mime);
+            audioPlaybackChain = audioPlaybackChain.then(async () => {
+              if (
+                vtAbort.signal.aborted ||
+                !turnGuardRef.current.canPlayTts(genId) ||
+                isRecordingUtteranceRef.current
+              ) {
+                return;
+              }
+              await playBlobWithLipSync(audioBlob, vtAbort.signal, genId);
+            });
+            return;
+          }
+
+          if (evType === "error") {
+            const payload = (ev.payload && typeof ev.payload === "object"
+              ? ev.payload
+              : {}) as { errorCode?: MascotErrorCode; message?: string; displayText?: string };
+            const code = (payload.errorCode ?? "NETWORK_ERROR") as MascotErrorCode;
+            useMascotStore.getState().setError(code, payload.message || code);
+            useMascotStore.getState().setMood("error_offline");
             useMascotStore.getState().setMascotReply(
-              "शोर की वजह से ठीक से सुनाई नहीं दिया — दोबारा बोलिए या नीचे बटन दबाएं।"
+              payload.displayText || "आवाज़ पहचानने में दिक्कत आई — कृपया दोबारा बोलें या टाइप करें।"
             );
           }
-          return;
-        }
-        consecutiveEmptySttRef.current = 0;
+        };
 
-        isBusyRef.current = false;
-        await runChatTurn(sttData.transcript);
+        while (!vtAbort.signal.aborted && genId === turnGenerationIdRef.current) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            await processLine(line);
+          }
+        }
+        if (buffer.trim() && !vtAbort.signal.aborted && genId === turnGenerationIdRef.current) {
+          await processLine(buffer);
+        }
+
+        // Wait for streamed MP3 chunks to finish playing cleanly
+        await audioPlaybackChain;
+
+        // If chat succeeded with reply text but TTS stream didn't emit audio, fall back once to /tts
+        if (
+          chatHandled &&
+          chatShouldSpeak &&
+          chatReplyHindi &&
+          receivedAudioChunks === 0 &&
+          !useMascotStore.getState().isMuted &&
+          !vtAbort.signal.aborted &&
+          genId === turnGenerationIdRef.current
+        ) {
+          await speakHindi(chatReplyHindi, genId);
+        }
+
+        if (
+          chatHandled &&
+          !vtAbort.signal.aborted &&
+          genId === turnGenerationIdRef.current &&
+          liveVoiceRef.current &&
+          mountedRef.current
+        ) {
+          isSpeakingTtsRef.current = false;
+          turnGuardRef.current.setPhase("listening");
+          useMascotStore.getState().setSpeaking(false);
+          useMascotStore.getState().setMood("listening");
+        }
       } catch (err) {
+        if (vtAbort.signal.aborted || genId !== turnGenerationIdRef.current) return;
         useMascotStore.getState().setMood("error_offline");
         useMascotStore.getState().setError(
           "NETWORK_ERROR",
-          err instanceof Error ? err.message : "STT network error."
+          err instanceof Error ? err.message : "Voice turn network error."
         );
         useMascotStore.getState().setMascotReply(
           "नेटवर्क दिक्कत आई है — कृपया दोबारा कोशिश करें।"
         );
       } finally {
+        if (voiceTurnAbortRef.current === vtAbort) {
+          voiceTurnAbortRef.current = null;
+        }
         isBusyRef.current = false;
         if (mountedRef.current) {
           useMascotStore.getState().setBusy(false);
+          bumpInactivityTimer();
           if (liveVoiceRef.current && !isSpeakingTtsRef.current) {
             useMascotStore.getState().setMood("listening");
           }
         }
       }
     },
-    [runChatTurn]
+    [
+      applyChatPayload,
+      bumpInactivityTimer,
+      pathname,
+      playBlobWithLipSync,
+      runChatTurn,
+      speakHindi,
+    ]
   );
 
   const beginUtteranceRecording = useCallback(
@@ -1027,8 +1741,10 @@ export function useMascotSession() {
       return;
     }
 
-    const pcm = concatFloat32Chunks(chunks);
-    if (pcm.length === 0) return;
+    const rawPcm = concatFloat32Chunks(chunks);
+    if (rawPcm.length === 0) return;
+    // Trim leading/trailing dead air (120 ms lead + 80 ms trail padding) -> ~30-50% smaller WAV upload
+    const pcm = trimSilenceFromPcm(rawPcm, 16_000, 0.012, 120, 80);
     const wavBuffer = encodePcm16kHzWav(pcm);
     const wavBlob = new Blob([wavBuffer], { type: "audio/wav" });
     if (wavBlob.size > MAX_AUDIO_BYTES) {
@@ -1113,6 +1829,8 @@ export function useMascotSession() {
           sumSq += normalized * normalized;
         }
         const rms = Math.sqrt(sumSq / timeData.length);
+        // Zero-re-render real-time mic amplitude for 3D listening ring (0..1)
+        micLevelRef.current = Math.min(1, rms * 14);
         const speechBandRatio = computeSpeechBandEnergyRatio(
           freqData,
           audioCtx.sampleRate,
@@ -1135,9 +1853,13 @@ export function useMascotSession() {
             const silentFor = now - lastVoiceAtRef.current;
             const totalFor = now - (speechStartedAtRef.current ?? now);
             const adaptiveStopMs =
-              totalFor < 1100
-                ? VAD_SILENCE_STOP_MS + VAD_SHORT_UTT_GRACE_MS
-                : VAD_SILENCE_STOP_MS;
+              expectedInputModeRef.current === "short"
+                ? VAD_SHORT_SILENCE_STOP_MS
+                : totalFor > 1500
+                  ? VAD_EXTENDED_SILENCE_STOP_MS
+                  : totalFor < 1100
+                    ? VAD_NORMAL_SILENCE_STOP_MS + VAD_SHORT_UTT_GRACE_MS
+                    : VAD_NORMAL_SILENCE_STOP_MS;
             if (silentFor >= adaptiveStopMs || totalFor >= VAD_MAX_UTTERANCE_MS) {
               finishPcmUtterance();
             }
@@ -1149,14 +1871,17 @@ export function useMascotSession() {
           rms,
           frameMs: frameDeltaMs,
           nowMs: now,
-          isSpeaking: isSpeakingTtsRef.current,
+          // Only arm speaking barge-in once REAL audio is actually playing out of the speakers!
+          isSpeaking: isAudioActuallyPlayingRef.current,
           isRecording: isRecordingUtteranceRef.current,
-          isBusy: isBusyRef.current,
+          isBusy: isBusyRef.current || (isSpeakingTtsRef.current && !isAudioActuallyPlayingRef.current),
           speechBandRatio,
+          ttsLevel: getTtsLevel(),
         });
 
-        if (event === "trigger_barge_in") {
-          // Atomic <150ms interrupt: kill TTS/audio/fetches, 0ms cooldown, preserve 450ms pre-roll!
+        if (event === "trigger_barge_in" || event === "trigger_thinking_interrupt") {
+          // Atomic <30ms interrupt during BOTH speaking AND thinking:
+          // kill TTS/audio/in-flight voice-turn fetch, bump generationId, preserve 450ms pre-roll!
           stopTts(true);
           isBusyRef.current = false;
           useMascotStore.getState().setBusy(false);
@@ -1214,6 +1939,66 @@ export function useMascotSession() {
     }
   }, [bumpInactivityTimer, loadDynamicInitialChips, primeAudioElement, speakHindi, unlockAudioContext]);
 
+  const sleepMascot = useCallback(
+    async (withGoodbye = true) => {
+      clearInactivityTimer();
+      const mascot = useMascotStore.getState();
+      if (withGoodbye && !mascot.isMuted) {
+        stopTts(false);
+        mascot.setMood("greeting");
+        const byeText = "अलविदा जी! जब भी ऑर्डर करना हो, मुझे टैप कर दीजिए।";
+        mascot.setMascotReply(byeText);
+        await speakHindi(byeText);
+      }
+      stopLiveVoice("idle");
+      mascot.setOpen(false);
+    },
+    [clearInactivityTimer, speakHindi, stopLiveVoice, stopTts]
+  );
+
+  useEffect(() => {
+    sleepMascotRef.current = sleepMascot;
+  }, [sleepMascot]);
+
+  const wakeAndListen = useCallback(async () => {
+    primeAudioElement();
+    void unlockAudioContext();
+    const mascot = useMascotStore.getState();
+    mascot.hydrateSavedName();
+    mascot.setOpen(true);
+    mascot.setError(null, null);
+    void loadDynamicInitialChips();
+    bumpInactivityTimer();
+
+    // Start hands-free mic immediately on the user's first tap on the 3D mascot
+    if (!liveVoiceRef.current) {
+      await startLiveVoice();
+    }
+
+    if (!mascot.hasGreeted) {
+      const greeting = buildInitialGreetingHindi(
+        useMascotStore.getState().savedName
+      );
+      mascot.setHasGreeted(true);
+      mascot.setMood("greeting");
+      mascot.setMascotReply(greeting);
+      await speakHindi(greeting);
+      if (liveVoiceRef.current) {
+        useMascotStore.getState().setMood("listening");
+      }
+    }
+  }, [bumpInactivityTimer, loadDynamicInitialChips, primeAudioElement, speakHindi, startLiveVoice, unlockAudioContext]);
+
+  const interruptSpeaking = useCallback(() => {
+    stopTts(true);
+    isBusyRef.current = false;
+    useMascotStore.getState().setBusy(false);
+    if (liveVoiceRef.current) {
+      turnGuardRef.current.setPhase("listening");
+      useMascotStore.getState().setMood("listening");
+    }
+  }, [stopTts]);
+
   const closeMascot = useCallback(() => {
     clearInactivityTimer();
     stopLiveVoice("idle");
@@ -1247,6 +2032,7 @@ export function useMascotSession() {
     const cleanPhone = mascot.customerPhone.replace(/\D/g, "");
     const cleanAddr = mascot.deliveryAddress.trim();
     const hasGps = Boolean(useLocationStore.getState().coordinates);
+    const chosenPay = mascot.paymentMethod;
 
     if (mascot.orderType !== "DINE_IN" && !/^[6-9]\d{9}$/.test(cleanPhone)) {
       mascot.setMood("confused");
@@ -1266,16 +2052,29 @@ export function useMascotSession() {
 
     if (cleanName) mascot.setCustomerName(cleanName, true);
     mascot.setError(null, null);
-    // Collapse the big form immediately and blur focused input so Live Voice resumes right away!
-    mascot.setShowCustomerForm(false);
+    typingFieldActiveRef.current = false;
+    // Keep checkout modal open cleanly until payment step finishes or summary opens!
     if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
 
+    const paymentText =
+      chosenPay === "UPI_ON_DELIVERY"
+        ? "UPI on Delivery"
+        : chosenPay === "PICKUP_PAY_NOW_UPI_NUMBER"
+          ? "Abhi number UPI par"
+          : "";
+
     const parts = [
+      mascot.orderType === "DELIVERY"
+        ? "Delivery"
+        : mascot.orderType === "PICKUP"
+          ? "Self Pickup"
+          : "Dine-In",
       cleanName ? `Mera naam ${cleanName} hai` : "",
       cleanPhone ? `phone number ${cleanPhone}` : "phone skip",
       mascot.orderType === "DELIVERY" && cleanAddr ? `address ${cleanAddr}` : "",
+      paymentText,
     ].filter(Boolean);
 
     await runChatTurn(parts.join(", "), {
@@ -1284,6 +2083,7 @@ export function useMascotSession() {
       phone: cleanPhone || undefined,
       deliveryAddress: cleanAddr || undefined,
       hasDeliveryGps: hasGps,
+      inputSource: "chip",
     });
   }, [bumpInactivityTimer, runChatTurn, unlockAudioContext]);
 
@@ -1351,7 +2151,16 @@ export function useMascotSession() {
   return {
     audioRef,
     mouthOpen,
+    getTtsLevel,
+    getTtsBands,
+    getMicLevel,
+    getVoicePhase,
+    setExpectedInputMode,
+    setTypingFieldActive,
     openMascot,
+    wakeAndListen,
+    sleepMascot,
+    interruptSpeaking,
     closeMascot,
     toggleRecord,
     toggleMute,

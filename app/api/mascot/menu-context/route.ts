@@ -33,7 +33,9 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    const startedAt = performance.now();
     const menuContext = await getLiveMenuContext();
+    const menuDur = Math.max(0, Math.round((performance.now() - startedAt) * 10) / 10);
     // Non-blocking background pre-warm of singletons & current IST Shalini 16kHz greetings
     void warmMascotRuntime();
 
@@ -44,6 +46,7 @@ export async function GET(request: NextRequest) {
         "X-Menu-Cache-At": menuContext.cachedAt,
         "X-Menu-Cache": menuContext.cacheHit ? "HIT" : "MISS",
         "X-Menu-Estimated-Tokens": String(menuContext.estimatedTokens),
+        "Server-Timing": `menu;dur=${menuDur.toFixed(1)}, total;dur=${menuDur.toFixed(1)}`,
       },
     });
   } catch (error) {

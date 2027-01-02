@@ -4,7 +4,10 @@ import {
   type Content,
   type FunctionDeclaration,
 } from "@google/genai";
-import { buildSystemInstruction } from "./systemPrompt";
+import {
+  buildDynamicTurnContext,
+  buildStaticSystemInstruction,
+} from "./systemPrompt";
 import {
   finalizeChatResponse,
   logMascotTelemetry,
@@ -145,12 +148,35 @@ export const MASCOT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "clearCart",
     description:
-      "Empties the entire cart, pending customization cards, and order summary. Call when the user says 'clear cart', 'cart empty kar do', 'sab hata do', 'mujhe kuch nahi chahiye', or 'start over'.",
+      "Empties the entire cart, pending customization cards, and order summary. ONLY call when the user EXPLICITLY asks to empty/clear the cart or cancel the entire order (e.g., 'clear cart', 'cart empty kar do', 'cart khali kar do', 'sab hata do', 'order cancel kar do', 'start over'). NEVER call on 'kuch nahi chahiye', 'nahi', or declining an upsell/topping!",
     parameters: {
       type: Type.OBJECT,
       properties: {
         reason: { type: Type.STRING, description: "Optional short reason (e.g. user_requested_reset)." },
       },
+    },
+  },
+  {
+    name: "openCart",
+    description:
+      "Opens the read-only cart view on screen whenever the user asks to see/check their cart or says 'card dikhao' / 'कार्ट दिखा दो' / 'कार्ड दिखा दीजिए'. NEVER starts checkout or asks Dine-In/Pickup!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        highlightLatest: {
+          type: Type.BOOLEAN,
+          description: "Highlight the most recently added item if helpful.",
+        },
+      },
+    },
+  },
+  {
+    name: "closeCart",
+    description:
+      "Closes the cart overlay when the user says 'cart band kar do' or 'close cart'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
     },
   },
   {
@@ -352,9 +378,16 @@ export class GeminiChatError extends Error {
   }
 }
 
+export interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  cachedContentTokenCount?: number;
+  candidatesTokenCount?: number;
+}
+
 export interface LlmTurnResult {
   replyText: string;
   toolCalls: RawLlmToolCall[];
+  usageMetadata?: GeminiUsageMetadata;
 }
 
 export type LlmGenerateFn = (params: {
@@ -363,16 +396,25 @@ export type LlmGenerateFn = (params: {
   signal: AbortSignal;
 }) => Promise<LlmTurnResult>;
 
-function buildGeminiContents(request: MascotChatRequest): Content[] {
-  const cappedHistory = request.history.slice(-12);
+export const MAX_GEMINI_HISTORY_TURNS = 8;
+
+function buildGeminiContents(
+  request: MascotChatRequest,
+  dynamicContextText?: string
+): Content[] {
+  const cappedHistory = request.history.slice(-MAX_GEMINI_HISTORY_TURNS);
   const contents: Content[] = cappedHistory.map((turn) => ({
     role: turn.role === "assistant" ? "model" : "user",
     parts: [{ text: turn.text }],
   }));
 
+  const finalText = dynamicContextText
+    ? `${dynamicContextText}\n\nUSER_TRANSCRIPT:\n${request.transcript}`
+    : request.transcript;
+
   contents.push({
     role: "user",
-    parts: [{ text: request.transcript }],
+    parts: [{ text: finalText }],
   });
 
   return contents;
@@ -435,9 +477,32 @@ async function callGeminiFlash(params: {
           : {},
     }));
 
+  const rawUsage = response.usageMetadata;
+  const usageMetadata: GeminiUsageMetadata | undefined = rawUsage
+    ? {
+        ...(typeof rawUsage.promptTokenCount === "number"
+          ? { promptTokenCount: rawUsage.promptTokenCount }
+          : {}),
+        ...(typeof rawUsage.cachedContentTokenCount === "number"
+          ? { cachedContentTokenCount: rawUsage.cachedContentTokenCount }
+          : {}),
+        ...(typeof rawUsage.candidatesTokenCount === "number"
+          ? { candidatesTokenCount: rawUsage.candidatesTokenCount }
+          : {}),
+      }
+    : undefined;
+
+  // Extract text parts directly so @google/genai doesn't log noisy "non-text parts functionCall" warnings
+  const candidateParts = response.candidates?.[0]?.content?.parts ?? [];
+  const extractedText = candidateParts
+    .map((p) => (typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : ""))
+    .join("")
+    .trim();
+
   return {
-    replyText: (response.text ?? "").trim(),
+    replyText: extractedText,
     toolCalls: rawToolCalls,
+    ...(usageMetadata ? { usageMetadata } : {}),
   };
 }
 
@@ -493,24 +558,39 @@ export async function runMascotChatTurn(params: {
   workingMemory?: import("./workingMemory").SessionWorkingMemory;
   generateFn?: LlmGenerateFn;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
+  onUsage?: (usage: GeminiUsageMetadata) => void;
 }): Promise<MascotChatResponse> {
   const startedAt = Date.now();
   const { request, menuContext } = params;
   const timeoutMs = params.timeoutMs ?? GEMINI_TIMEOUT_MS;
-  const systemInstruction = buildSystemInstruction(
+
+  // Static-only systemInstruction enables Gemini automatic implicit prefix caching across turns & users!
+  const systemInstruction = buildStaticSystemInstruction(menuContext);
+  const dynamicContextText = buildDynamicTurnContext({
     menuContext,
-    request.customerContext,
-    request.cartSnapshot,
-    {
-      currentState: params.currentState,
-      consecutiveEnglishTurns: params.consecutiveEnglishTurns,
-      workingMemory: params.workingMemory,
-    }
-  );
-  const contents = buildGeminiContents(request);
+    customerContext: request.customerContext,
+    cartSnapshot: request.cartSnapshot,
+    customizationQueue: request.customizationQueue,
+    checkoutFlow: request.checkoutFlow,
+    currentState: params.currentState,
+    consecutiveEnglishTurns: params.consecutiveEnglishTurns,
+    workingMemory: params.workingMemory,
+  });
+  const contents = buildGeminiContents(request, dynamicContextText);
 
   const controller = new AbortController();
   let timedOut = false;
+  const onParentAbort = () => {
+    controller.abort(params.abortSignal?.reason ?? new Error("Client aborted turn"));
+  };
+  if (params.abortSignal) {
+    if (params.abortSignal.aborted) {
+      onParentAbort();
+    } else {
+      params.abortSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error(`Gemini chat timed out after ${timeoutMs}ms`));
@@ -548,6 +628,13 @@ export async function runMascotChatTurn(params: {
     throw mapGeminiError(error, timedOut || controller.signal.aborted);
   } finally {
     clearTimeout(timer);
+    if (params.abortSignal) {
+      params.abortSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  if (llmResult.usageMetadata && params.onUsage) {
+    params.onUsage(llmResult.usageMetadata);
   }
 
   const rehydratedToolCalls = rehydrateToolCallAliases(

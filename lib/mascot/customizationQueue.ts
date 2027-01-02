@@ -65,10 +65,12 @@ function hydrateQueueItem(
     fullPrice: v.price,
   }));
 
+  // Cross-sell items (Ice Cream, Oreo, Kit Kat, Brownie, Cold Coffee, Add Small Fries + Masala Coke)
+  // are NOT burger/pizza customizations — keep them strictly out of customization cards & prompts!
   const availableAddOnsForCurrentVariant = getPricedCompatibleAddOns(
     menuItem,
     selectedVariant?.name ?? null
-  );
+  ).filter((a) => !isAdditionalUpsellAddOn(a));
 
   const pricing = calculateAuthoritativeLinePrice({
     menuItem,

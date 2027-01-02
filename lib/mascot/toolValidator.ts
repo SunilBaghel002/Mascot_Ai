@@ -1,3 +1,7 @@
+import {
+  extractKeepOnlyOrderText,
+  isClearCartCommand,
+} from "./clearAndCheckout";
 import { randomUUID } from "node:crypto";
 import {
   consumeConfirmationToken,
@@ -13,6 +17,7 @@ import {
 import {
   formatPhoneForSpeech,
   normalizeHindiPhoneNumber,
+  sanitizeCustomerName,
   sanitizeTextForTTS,
 } from "./normalizer";
 import {
@@ -261,10 +266,28 @@ const BROAD_FAMILY_PATTERNS: ReadonlyArray<{
     specificModifierRegex: /\b(?:tandoori|kurkure|fried|steam|combo|gravy|cheese)\b|तंदूरी|कुरकुरे|स्टीम/i,
   },
   {
+    slug: "shake",
+    label: "Shakes & Cold Coffee",
+    broadRegex: /\b(?:shakes?|thick\s*shakes?|milkshakes?|cold\s*coffee)\b|शेक|मिल्कशेक|कोल्ड\s*कॉफ़ी|कोल्ड\s*कॉफी/i,
+    specificModifierRegex: /\b(?:oreo|kitkat|chocolate|mango|vanilla|strawberry|butterscotch|blueberry|mocha)\b|ओरियो|चॉकलेट|मैंगो|वनीला/i,
+  },
+  {
+    slug: "ice-cream",
+    label: "Ice Cream",
+    broadRegex: /\b(?:ice[\s-]*creams?|sundae)\b|आइस\s*क्रीम|आइसक्रीम|संडे/i,
+    specificModifierRegex: /\b(?:hot\s+chocolate\s+fudge|brownie\s+sundae)\b/i,
+  },
+  {
+    slug: "fries",
+    label: "French Fries",
+    broadRegex: /\b(?:french\s*fries|fries)\b|फ्रेंच\s*फ्राइज़|फ्राइज़|फ्राइज/i,
+    specificModifierRegex: /\b(?:peri\s*peri|cheesy|cheese\s+loaded|loaded)\b|पेरी|चीज़ी/i,
+  },
+  {
     slug: "drink",
     label: "Drinks & Beverages",
-    broadRegex: /\b(?:drinks?|beverages?|cold\s*drinks?|mocktails?|coolers?|shakes?)\b|ड्रिंक्स?|कोल्ड\s*ड्रिंक्स?|शेक|ठंडा/i,
-    specificModifierRegex: /\b(?:coffee|mocktail|mojito|soda|water|lassi)\b|कॉफी|कॉफ़ी|मोहितो/i,
+    broadRegex: /\b(?:drinks?|beverages?|cold\s*drinks?|mocktails?|coolers?)\b|ड्रिंक्स?|बेवरेज(?:ेस|ेज)?|कोल्ड\s*ड्रिंक्स?|मॉकटेल|ठंडा/i,
+    specificModifierRegex: /\b(?:mojito|soda|water|lassi|red\s*bull|shikanji|chai|tea|cappuccino)\b|मोहितो|चाय/i,
   },
   {
     slug: "pasta",
@@ -714,8 +737,30 @@ export function validateAndSanitizeToolCalls(params: {
       }
 
       case "clearCart": {
+        // HARD SAFETY LOCK: NEVER wipe the user's cart unless the user EXPLICITLY asked to empty/cancel it!
+        if (!isClearCartCommand(transcript) && !extractKeepOnlyOrderText(transcript)) {
+          validationErrors.push("CLEAR_CART_UNREQUESTED_BLOCKED");
+          break;
+        }
         const parsed = ClearCartArgsSchema.safeParse(raw.args ?? {});
         validatedCalls.push({ name: "clearCart", args: parsed.success ? parsed.data : {} });
+        break;
+      }
+
+      case "openCart": {
+        validatedCalls.push({
+          name: "openCart",
+          args: {
+            ...(typeof args.highlightLatest === "boolean"
+              ? { highlightLatest: args.highlightLatest }
+              : {}),
+          },
+        });
+        break;
+      }
+
+      case "closeCart": {
+        validatedCalls.push({ name: "closeCart", args: {} });
         break;
       }
 
@@ -788,10 +833,14 @@ export function validateAndSanitizeToolCalls(params: {
           validationErrors.push("UNREQUESTED_DELIVERY_IGNORED");
         }
 
+        const sanitizedName =
+          typeof args.name === "string" ? sanitizeCustomerName(args.name) : null;
+        if (typeof args.name === "string" && args.name.trim() && !sanitizedName) {
+          validationErrors.push(`INVALID_NAME_STRIPPED:${args.name.trim().slice(0, 24)}`);
+        }
+
         const parsed = SetCustomerInfoArgsSchema.safeParse({
-          ...(typeof args.name === "string" && args.name.trim()
-            ? { name: args.name.trim() }
-            : {}),
+          ...(sanitizedName ? { name: sanitizedName } : {}),
           ...(normalizedPhone ? { phone: normalizedPhone } : {}),
           ...(safeAddress ? { deliveryAddress: safeAddress } : {}),
           ...(safeOrderType ? { orderType: safeOrderType } : {}),
@@ -1142,6 +1191,10 @@ function buildReplyFromToolCalls(
     }
     case "clearCart":
       return "जी, कार्ट खाली कर दी! कुछ और ऑर्डर करना हो तो बताइए।";
+    case "openCart":
+      return "आपका कार्ट स्क्रीन पर दिखा दिया है। कुछ बदलना है या चेकआउट करें?";
+    case "closeCart":
+      return "ठीक है, कार्ट बंद कर दिया। कुछ और चाहिए?";
     case "showOrderSummary":
       return "स्क्रीन पर समरी है — देख लीजिए और कन्फ़र्म कीजिए।";
     case "requestDeliveryLocation":
@@ -1153,7 +1206,7 @@ function buildReplyFromToolCalls(
         ? `जी, मैंने आपका नंबर ${formatPhoneForSpeech(primary.args.phone)} सेव कर लिया है। क्या ये सही है?`
         : "जी, डिटेल्स सेव हो गईं!";
     case "modifyCartItemAddOns":
-      return "हो गया, टॉपिंग्स अपडेट कर दी हैं! कुछ और बदलना है?";
+      return "एक बार चेक कर लेता हूँ — कौन सी टॉपिंग बदलनी है बताइए?";
     case "replaceCartItem":
       return "बदल दिया! कुछ और चाहिए या चेकआउट करें?";
     case "orderMultipleItems":
@@ -1196,7 +1249,7 @@ function buildContextAwareFallback(request: MascotChatRequest): string {
   }
 
   if (!customerContext.orderType) {
-    return `जी, आपके कार्ट में ${cartSnapshot.length} आइटम हैं (कुल ${grandTotal} रुपये, 5% GST सहित)। ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?`;
+    return `जी, आपके कार्ट में ${cartSnapshot.length} आइटम हैं (कुल ${grandTotal} रुपये, 5% GST सहित)। आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?`;
   }
 
   if (

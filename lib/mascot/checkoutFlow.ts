@@ -1,4 +1,9 @@
-import { normalizeHindiPhoneNumber } from "./normalizer";
+import {
+  extractCustomerDetailsFromSpeech,
+  hasValidCoordinates,
+  normalizeHindiPhoneNumber,
+  sanitizeCustomerName,
+} from "./normalizer";
 import { hasExplicitCheckoutIntent } from "./part2Processor";
 import { INDIAN_MOBILE_REGEX } from "./schemas";
 import type {
@@ -103,16 +108,68 @@ const PICKUP_PAY_CHIPS: MascotQuickChip[] = [
   { id: "cf-pk-upi", label: "Abhi Number/UPI Par", value: "Abhi number UPI par" },
 ];
 
+export function isViewCartIntent(
+  transcript: string,
+  hasActiveCustomizationQueue = false
+): boolean {
+  const clean = transcript.trim();
+  if (!clean) return false;
+  // Don't hijack explicit customization-card talk ("card 2 large kar do") when queue is active
+  if (
+    hasActiveCustomizationQueue &&
+    /(?:card\s*[1-9]|cards?\s*(?:ka|ke|ki|mein|me|size|large|medium|small|topping)|कार्ड\s*[1-9]|कार्ड\s*(?:का|के|की|में|साइज़))/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return /(?:(?:ek\s+baar\s+(?:fir|phir)\s+se|dobara|phir\s+se|mera|meri|apna|my|show|open|view|dekhna|dikha|dikhao|dikhaiye|batao|bataiye|khole?|khol\s+do).{0,24}(?:cart|card|कार्ट|कार्ड)|(?:cart|card|कार्ट|कार्ड)\s*(?:show\s*(?:kar(?:o|do|iye)?|कर(?:ो|दो|िए|दीजिए))?|dikha\s*(?:do|o|iye|dijiye)?|dikhao|dikhaiye|open\s*kar(?:o|iye)?|view\s*kar(?:o|iye)?|khol\s*do|mein\s+kya(?:\s+kya)?\s+hai|me\s+kya(?:\s+kya)?\s+hai|दिखा\s*(?:ओ|दो|दीजिए|देना)|शो\s*(?:करो|करिए|कर\s*दो|करना)|खोल\s*(?:ओ|दो|दीजिए)|में\s+क्या(?:\s*क्या)?\s+है)|mere\s+order\s+mein\s+kya(?:\s+kya)?\s+hai|मेरे\s+ऑर्डर\s+में\s+क्या(?:\s*क्या)?\s+है|what(?:'s|\s+is)\s+in\s+my\s+cart)/i.test(
+    clean
+  );
+}
+
+export function isCloseCartIntent(transcript: string): boolean {
+  return /(?:(?:cart|card|कार्ट|कार्ड)\s*(?:band\s*(?:kar\s*do|karo|kar\s*dijiye)|close\s*(?:karo|kar\s*do)?|hata\s*do|बंद\s*(?:कर\s*दो|करो|कर\s*दीजिए)|हटा\s*दो)|close\s+(?:the\s+)?cart|hide\s+(?:the\s+)?cart)/i.test(
+    transcript.trim()
+  );
+}
+
+/**
+ * Mandatory escape hatch from active checkout steps whenever user resumes ordering,
+ * edits/removes items, browses menu, views cart, clears cart, or explicitly steps back.
+ * Preserves already-collected name/phone/address/orderType so returning is effortless!
+ */
+export function exitCheckoutMode(flow: CheckoutFlowState): CheckoutFlowState {
+  if (!flow.inCheckout && !flow.hasSeenSummary) return flow;
+  return {
+    ...flow,
+    inCheckout: false,
+    hasSeenSummary: false,
+  };
+}
+
 export function detectExplicitOrderType(transcript: string): MascotOrderType | null {
   const clean = transcript.trim();
   if (!clean) return null;
-  if (/(?:\bdine[\s-]*in\b|yahi\s+khana\s+hai|table\s+(?:pe|par)|यहीं\s+खाना\s+है|डाइन[\s-]*इन)/i.test(clean)) {
+  if (
+    /(?:\bdine[\s-]*in\b|\bdining\b|yahi\s+khana\s+hai|table\s+(?:pe|par)|cafe\s+me(?:in)?|यहीं\s+खाना\s+है|यहीं\s+खाऊंगा|यहीं\s+खाएंगे|कैफे\s+में|डाइन[\s-]*इन|डायनिंग)/i.test(
+      clean
+    )
+  ) {
     return "DINE_IN";
   }
-  if (/(?:\bself[\s-]*pickup\b|\bpickup\b|\btake\s*away\b|khud\s+le\s+jaunga|पिकअप|टेकअवे)/i.test(clean)) {
+  if (
+    /(?:\bself[\s-]*pick[\s-]*up\b|\bpick[\s-]*up\b|\btake[\s-]*away\b|khud\s+le\s+(?:jaunga|jaungi|lunga|lungi)|पिक[\s-]*अप|पीक[\s-]*अप|सेल्फ[\s-]*पिक[\s-]*अप|टेक[\s-]*अवे|खुद\s+ले\s+(?:जाऊंगा|जाऊंगी|लूंगा|लूंगी))/i.test(
+      clean
+    )
+  ) {
     return "PICKUP";
   }
-  if (/(?:\bhome\s+delivery\b|\bdoorstep\b|\bdelivery\b|ghar\s+(?:pe|par)\s+bhej|डिलीवरी|घर\s*पे)/i.test(clean)) {
+  if (
+    /(?:\bhome\s+delivery\b|\bdoorstep\b|\bdelivery\b|ghar\s+(?:pe|par)\s+bhej|डिलीवरी|डिलिवरी|घर\s*(?:पे|पर|भिजवा))/i.test(
+      clean
+    )
+  ) {
     return "DELIVERY";
   }
   return null;
@@ -143,14 +200,6 @@ export function detectExplicitPaymentChoice(
   return null;
 }
 
-function extractInlineName(transcript: string): string | null {
-  const m = transcript.match(
-    /(?:mera\s+naam|my\s+name\s+is|naam|name)\s+([A-Za-z\u0900-\u097F]{2,25})(?:\s+hai|\s*[,।]|$)/i
-  );
-  if (m?.[1]) return m[1].trim();
-  return null;
-}
-
 export interface DeterministicCheckoutResult {
   intercepted: boolean;
   checkoutFlow: CheckoutFlowState;
@@ -173,6 +222,7 @@ export interface DeterministicCheckoutResult {
 export function evaluateDeterministicCheckout(params: {
   transcript: string;
   inputSource?: "voice" | "text" | "chip";
+  lastAssistantText?: string;
   checkoutFlow: CheckoutFlowState;
   cartSnapshot: MascotCartItemSnapshot[];
   customizationQueue: MascotCustomizationQueueItem[];
@@ -182,11 +232,27 @@ export function evaluateDeterministicCheckout(params: {
     phone?: string;
     deliveryAddress?: string;
     hasDeliveryGps: boolean;
+    coordinates?: { lat: number; lng: number } | null;
   };
 }): DeterministicCheckoutResult | null {
   const { transcript, cartSnapshot, customizationQueue, customerContext } = params;
   const flow: CheckoutFlowState = { ...params.checkoutFlow };
   const hasIncompleteQueue = customizationQueue.some((q) => q.status !== "completed");
+
+  // Never hijack read-only "show/close cart/card" turns into checkout!
+  if (isViewCartIntent(transcript, hasIncompleteQueue) || isCloseCartIntent(transcript)) {
+    return null;
+  }
+
+  // Step-back escape hatch ("ruko, pehle kuch aur add karna hai")
+  if (
+    flow.inCheckout &&
+    /(?:pehle\s+kuch\s+aur|aur\s+add\s+karna|ruk(?:o|iye)\s*,?\s*(?:ek|aur|pehle)|back\s+to\s+menu|पहले\s+कुछ\s+और|और\s+ऐड\s+करना)/i.test(
+      transcript
+    )
+  ) {
+    return null;
+  }
 
   const triggeredCheckout =
     hasExplicitCheckoutIntent(transcript) ||
@@ -196,20 +262,57 @@ export function evaluateDeterministicCheckout(params: {
     flow.inCheckout && flow.orderTypeConfirmed
       ? detectExplicitPaymentChoice(transcript, flow.orderType)
       : null;
-  const phoneParsed = normalizeHindiPhoneNumber(transcript);
-  const inlineName = extractInlineName(transcript);
-  const hasPhoneUpdate = phoneParsed.isValid && Boolean(phoneParsed.normalized);
+  const hasValidStoredCoords = customerContext.coordinates
+    ? hasValidCoordinates(customerContext.coordinates)
+    : Boolean(customerContext.hasDeliveryGps);
+  const existingName = (customerContext.name ?? customerContext.savedName ?? "").trim();
+  const effectiveAddressPre = (customerContext.deliveryAddress ?? "").trim();
+  const hasLocationPre = Boolean(effectiveAddressPre) && hasValidStoredCoords;
+  const botAskedForName = /(?:आपका नाम|नाम क्या|नाम बता|your name|tell me your name|what(?:'s| is) your name)/i.test(
+    params.lastAssistantText ?? ""
+  );
+  // NEVER interpret a bare phrase (like "दबा दिया") as a customer name unless the bot
+  // actually asked for Name AND Delivery GPS location is already present!
+  const awaitingBareName =
+    flow.inCheckout &&
+    flow.orderTypeConfirmed &&
+    !existingName &&
+    (flow.orderType !== "DELIVERY" || hasLocationPre) &&
+    botAskedForName;
+  const isGpsActionAck =
+    flow.inCheckout &&
+    flow.orderType === "DELIVERY" &&
+    /(?:दबा\s*(?:दिया|दिए|दी)|अलाउ\s*कर|डिटेक्ट\s*कर|ऑन\s*कर\s*दिया|हो\s*गया|कर\s*दिया|\b(?:daba\s*diya|pressed|clicked|tapped|allowed|done|detected|kar\s*diya|ho\s*gaya)\b)/i.test(
+      transcript
+    );
 
-  // Only take control when user triggered checkout OR is actively moving through checkout steps
+  const extractedDetails = isGpsActionAck
+    ? { name: null, phone: null }
+    : extractCustomerDetailsFromSpeech(transcript, {
+        awaitingName: awaitingBareName,
+      });
+  const phoneParsed = normalizeHindiPhoneNumber(transcript);
+  const inlineName = isGpsActionAck ? null : sanitizeCustomerName(extractedDetails.name);
+  const extractedPhone =
+    extractedDetails.phone ?? (phoneParsed.isValid ? phoneParsed.normalized : null);
+  const hasPhoneUpdate = Boolean(extractedPhone);
+
+  // Only take control when user triggered checkout OR is actively moving through clean checkout fields.
+  // Natural questions/edits fall straight through to Gemini!
+  const isNaturalQuestion = /\?|kitna|kitne|kya\s+(?:hai|fark|rate|price)|available|nahi\s+hai|why|how/i.test(
+    transcript
+  );
   const shouldHandle =
-    triggeredCheckout ||
-    (flow.inCheckout &&
-      !flow.hasSeenSummary &&
-      (Boolean(explicitOrderType) ||
-        Boolean(activePayChoice) ||
-        hasPhoneUpdate ||
-        Boolean(inlineName) ||
-        /(?:detect\s+(?:my\s+)?location|gps|skip\s+phone|phone\s+skip)/i.test(transcript)));
+    !isNaturalQuestion &&
+    (triggeredCheckout ||
+      (Boolean(explicitOrderType) && cartSnapshot.length > 0 && !hasIncompleteQueue) ||
+      (flow.inCheckout &&
+        !flow.hasSeenSummary &&
+        (Boolean(activePayChoice) ||
+          hasPhoneUpdate ||
+          Boolean(inlineName) ||
+          isGpsActionAck ||
+          /(?:detect\s+(?:my\s+)?location|gps|skip\s+phone|phone\s+skip)/i.test(transcript))));
 
   if (!shouldHandle) return null;
 
@@ -226,29 +329,35 @@ export function evaluateDeterministicCheckout(params: {
     flow.orderType = explicitOrderType;
     flow.orderTypeConfirmed = true;
     flow.hasSeenSummary = false;
-    // Reset payment choice when switching order type
+    // Auto-set natural default payment method for ALL 3 order types — NEVER force a "Cash या UPI?" question!
     if (explicitOrderType === "DINE_IN") {
       flow.paymentMethod = "COUNTER_CASH_OR_UPI";
       flow.paymentMethodConfirmed = true;
-    } else if (params.checkoutFlow.orderType !== explicitOrderType) {
-      flow.paymentMethod = null;
-      flow.paymentMethodConfirmed = false;
+    } else if (explicitOrderType === "PICKUP") {
+      const explicitPay = detectExplicitPaymentChoice(transcript, "PICKUP");
+      flow.paymentMethod = explicitPay ?? "PICKUP_PAY_AT_COUNTER";
+      flow.paymentMethodConfirmed = true;
+    } else if (explicitOrderType === "DELIVERY") {
+      const explicitPay = detectExplicitPaymentChoice(transcript, "DELIVERY");
+      flow.paymentMethod = explicitPay ?? "COD";
+      flow.paymentMethodConfirmed = true;
     }
     toolCalls.push({ name: "setOrderType", args: { orderType: explicitOrderType } });
   }
 
-  // Capture explicit customer info from this turn
+  // Monotonically capture explicit customer info from this turn (never overwrite valid fields with empty!)
   const effectiveName = (inlineName ?? customerContext.name ?? customerContext.savedName ?? "").trim();
-  const effectivePhone = (hasPhoneUpdate ? phoneParsed.normalized! : customerContext.phone ?? "").trim();
+  const effectivePhone = (hasPhoneUpdate ? extractedPhone! : customerContext.phone ?? "").trim();
   const effectiveAddress = (customerContext.deliveryAddress ?? "").trim();
   const hasValidPhone = INDIAN_MOBILE_REGEX.test(effectivePhone);
+  const hasLocation = Boolean(effectiveAddress) && hasValidStoredCoords;
 
   if (inlineName || hasPhoneUpdate) {
     toolCalls.push({
       name: "setCustomerInfo",
       args: {
         ...(inlineName ? { name: inlineName } : {}),
-        ...(hasPhoneUpdate ? { phone: phoneParsed.normalized! } : {}),
+        ...(hasPhoneUpdate ? { phone: extractedPhone! } : {}),
         ...(flow.orderType ? { orderType: flow.orderType } : {}),
       },
     });
@@ -256,7 +365,7 @@ export function evaluateDeterministicCheckout(params: {
 
   // ── STEP A: Order Type MUST be explicitly confirmed! ──
   if (!flow.orderTypeConfirmed || !flow.orderType) {
-    const reply = "Dine-In, Pickup या Delivery — कैसे लेना चाहेंगे?";
+    const reply = "आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?";
     return {
       intercepted: true,
       checkoutFlow: flow,
@@ -266,15 +375,31 @@ export function evaluateDeterministicCheckout(params: {
       toolCalls,
       quickChips: ORDER_TYPE_CHIPS,
       needsConfirmation: false,
+      requestCustomerModal: true,
+      customerModalFields: ["name", "phone"],
       ruleTag: "cf_step_a_ask_order_type",
     };
   }
 
-  // ── STEP B: Order-Type-Specific Customer Info & Payment Branching ──
+  // Respect any optional voluntary payment preference spoken by user without ever prompting for it!
+  const voluntaryPay = detectExplicitPaymentChoice(transcript, flow.orderType);
+  if (voluntaryPay) {
+    flow.paymentMethod = voluntaryPay;
+    flow.paymentMethodConfirmed = true;
+    toolCalls.push({ name: "setCustomerInfo", args: { paymentMethod: voluntaryPay } });
+  }
+
+  // ── STEP B: Collect ONLY required customer details (ZERO "Cash या UPI?" interrogation!) ──
   if (flow.orderType === "DELIVERY") {
-    if (!customerContext.hasDeliveryGps || !effectiveAddress) {
+    if (!flow.paymentMethod) {
+      flow.paymentMethod = "COD";
+    }
+    flow.paymentMethodConfirmed = true;
+    if (!hasLocation) {
       flow.customerInfoCollected = false;
-      const reply = "डिलीवरी के लिए GPS लोकेशन और पता बता दीजिए।";
+      const reply = isGpsActionAck
+        ? "अभी लोकेशन नहीं मिली जी — browser permission allow करके GPS बटन दोबारा दबा दीजिए, या पता बोल दीजिए।"
+        : "डिलीवरी के लिए अपनी लोकेशन बता दीजिए, या स्क्रीन पर GPS बटन दबा दीजिए।";
       return {
         intercepted: true,
         checkoutFlow: flow,
@@ -286,12 +411,14 @@ export function evaluateDeterministicCheckout(params: {
         needsConfirmation: false,
         requestCustomerModal: true,
         customerModalFields: ["name", "phone", "address", "gps"],
-        ruleTag: "cf_step_b_delivery_gps",
+        ruleTag: isGpsActionAck ? "cf_step_b_delivery_gps_retry" : "cf_step_b_delivery_gps",
       };
     }
-    if (!effectiveName || !hasValidPhone) {
+    if (!effectiveName) {
       flow.customerInfoCollected = false;
-      const reply = "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?";
+      const reply = isGpsActionAck
+        ? `बढ़िया! लोकेशन मिल गई (${effectiveAddress})। अब बताइए, आपका नाम क्या है?`
+        : "आपका नाम क्या है?";
       return {
         intercepted: true,
         checkoutFlow: flow,
@@ -302,19 +429,13 @@ export function evaluateDeterministicCheckout(params: {
         quickChips: [],
         needsConfirmation: false,
         requestCustomerModal: true,
-        customerModalFields: ["name", "phone"],
-        ruleTag: "cf_step_b_delivery_info",
+        customerModalFields: hasValidPhone ? ["name"] : ["name", "phone"],
+        ruleTag: "cf_step_b_delivery_name",
       };
     }
-    flow.customerInfoCollected = true;
-    const pay = detectExplicitPaymentChoice(transcript, "DELIVERY");
-    if (pay) {
-      flow.paymentMethod = pay;
-      flow.paymentMethodConfirmed = true;
-      toolCalls.push({ name: "setCustomerInfo", args: { paymentMethod: pay } });
-    }
-    if (!flow.paymentMethodConfirmed || !flow.paymentMethod) {
-      const reply = "डिलीवरी पर Cash करेंगे या UPI?";
+    if (!hasValidPhone) {
+      flow.customerInfoCollected = false;
+      const reply = `धन्यवाद ${effectiveName} जी! कृपया 10 अंकों का मोबाइल नंबर बता दीजिए।`;
       return {
         intercepted: true,
         checkoutFlow: flow,
@@ -322,11 +443,14 @@ export function evaluateDeterministicCheckout(params: {
         replyTextHindi: reply,
         displayText: reply,
         toolCalls,
-        quickChips: DELIVERY_PAY_CHIPS,
+        quickChips: [],
         needsConfirmation: false,
-        ruleTag: "cf_step_b_delivery_payment",
+        requestCustomerModal: true,
+        customerModalFields: ["phone"],
+        ruleTag: "cf_step_b_delivery_phone",
       };
     }
+    flow.customerInfoCollected = true;
   } else if (flow.orderType === "DINE_IN") {
     flow.paymentMethod = "COUNTER_CASH_OR_UPI";
     flow.paymentMethodConfirmed = true;
@@ -349,9 +473,13 @@ export function evaluateDeterministicCheckout(params: {
     }
     flow.customerInfoCollected = true;
   } else if (flow.orderType === "PICKUP") {
-    if (!effectiveName || !hasValidPhone) {
+    if (!flow.paymentMethod) {
+      flow.paymentMethod = "PICKUP_PAY_AT_COUNTER";
+    }
+    flow.paymentMethodConfirmed = true;
+    if (!effectiveName && !hasValidPhone) {
       flow.customerInfoCollected = false;
-      const reply = "आपका नाम और 10 अंकों का फ़ोन नंबर क्या है?";
+      const reply = "ठीक है, पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा। आपका नाम और 10 अंकों का नंबर बता दीजिए।";
       return {
         intercepted: true,
         checkoutFlow: flow,
@@ -363,18 +491,12 @@ export function evaluateDeterministicCheckout(params: {
         needsConfirmation: false,
         requestCustomerModal: true,
         customerModalFields: ["name", "phone"],
-        ruleTag: "cf_step_b_pickup_info",
+        ruleTag: "cf_step_b_pickup_name_phone",
       };
     }
-    flow.customerInfoCollected = true;
-    const pay = detectExplicitPaymentChoice(transcript, "PICKUP");
-    if (pay) {
-      flow.paymentMethod = pay;
-      flow.paymentMethodConfirmed = true;
-      toolCalls.push({ name: "setCustomerInfo", args: { paymentMethod: pay } });
-    }
-    if (!flow.paymentMethodConfirmed || !flow.paymentMethod) {
-      const reply = "पिकअप पर काउंटर पे पेमेंट करेंगे या अभी UPI से?";
+    if (!effectiveName) {
+      flow.customerInfoCollected = false;
+      const reply = "आपका नाम क्या है?";
       return {
         intercepted: true,
         checkoutFlow: flow,
@@ -382,26 +504,44 @@ export function evaluateDeterministicCheckout(params: {
         replyTextHindi: reply,
         displayText: reply,
         toolCalls,
-        quickChips: PICKUP_PAY_CHIPS,
+        quickChips: [],
         needsConfirmation: false,
-        ruleTag: "cf_step_b_pickup_payment",
+        requestCustomerModal: true,
+        customerModalFields: hasValidPhone ? ["name"] : ["name", "phone"],
+        ruleTag: "cf_step_b_pickup_name",
       };
     }
+    if (!hasValidPhone) {
+      flow.customerInfoCollected = false;
+      const reply = `धन्यवाद ${effectiveName} जी! कृपया 10 अंकों का मोबाइल नंबर बता दीजिए।`;
+      return {
+        intercepted: true,
+        checkoutFlow: flow,
+        state: "COLLECT_CUSTOMER_INFO",
+        replyTextHindi: reply,
+        displayText: reply,
+        toolCalls,
+        quickChips: [],
+        needsConfirmation: false,
+        requestCustomerModal: true,
+        customerModalFields: ["phone"],
+        ruleTag: "cf_step_b_pickup_phone",
+      };
+    }
+    flow.customerInfoCollected = true;
   }
 
-  // ── STEP C: All 4 Gates Met -> Show FINAL_SUMMARY! ──
+  // ── STEP C: All Required Details Met -> Go Straight to FINAL_SUMMARY! ──
   const subtotal = cartSnapshot.reduce((s, i) => s + i.totalPrice, 0);
   const grandTotal = subtotal + Math.round(subtotal * 0.05);
   flow.hasSeenSummary = true;
 
-  const shortPayTag = flow.paymentMethod?.includes("UPI") ? "UPI" : "Cash";
-  const orderLabel =
+  const summaryReply =
     flow.orderType === "DELIVERY"
-      ? `Delivery (${shortPayTag})`
+      ? `अभी ऑनलाइन पेमेंट चालू नहीं है — आप डिलीवरी पर पेमेंट कर दीजिएगा। कुल ₹${grandTotal}, Delivery। स्क्रीन पर समरी है — कन्फ़र्म कर दूँ?`
       : flow.orderType === "PICKUP"
-        ? `Pickup (${shortPayTag})`
-        : "Dine-In";
-  const summaryReply = `कुल ₹${grandTotal}, ${orderLabel}। स्क्रीन पर समरी है — कन्फ़र्म कर दूँ?`;
+        ? `ठीक है, पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा। कुल ₹${grandTotal}, Pickup। स्क्रीन पर समरी है — कन्फ़र्म कर दूँ?`
+        : `ठीक है, पेमेंट काउंटर पर कर दीजिएगा। कुल ₹${grandTotal}, Dine-In। स्क्रीन पर समरी है — कन्फ़र्म कर दूँ?`;
   return {
     intercepted: true,
     checkoutFlow: flow,

@@ -139,8 +139,18 @@ export interface RecommendedItemMemory {
   reason?: string;
 }
 
+export interface PendingOfferMemory {
+  requestedName: string;
+  suggestedItem: {
+    menuItemId: string;
+    itemName: string;
+    startingPrice: number;
+  };
+}
+
 export interface SessionWorkingMemory {
   lastRecommendedItems: RecommendedItemMemory[];
+  pendingOffer?: PendingOfferMemory | null;
   lastDisplayedCategory?: string | null;
   lastSearchQuery?: string | null;
   userPreferences: {
@@ -241,6 +251,14 @@ export type MascotToolCall =
       args: Record<string, never>;
     }
   | {
+      name: "openCart";
+      args: { highlightLatest?: boolean };
+    }
+  | {
+      name: "closeCart";
+      args: Record<string, never>;
+    }
+  | {
       name: "setCustomerInfo";
       args: {
         name?: string;
@@ -287,6 +305,22 @@ export type MascotToolCall =
     };
 
 // ── API Contracts ──
+export interface MascotCategoryPickerOption {
+  menuItemId: string;
+  name: string;
+  startingPrice: number;
+  isVeg: boolean;
+  requiresCustomization: boolean;
+}
+
+export interface MascotCategoryPickerCard {
+  pickerId: string;
+  categorySlug: string;
+  title: string;
+  quantity: number;
+  options: MascotCategoryPickerOption[];
+}
+
 export interface MascotChatRequest {
   sessionId: string;
   transcript: string;
@@ -294,6 +328,7 @@ export interface MascotChatRequest {
   history: MascotHistoryTurn[]; // Max last 12 turns
   cartSnapshot: MascotCartItemSnapshot[];
   customizationQueue?: MascotCustomizationQueueItem[];
+  categoryPickers?: MascotCategoryPickerCard[];
   workingMemory?: SessionWorkingMemory;
   checkoutFlow?: CheckoutFlowState;
   confirmationToken?: string;
@@ -304,6 +339,7 @@ export interface MascotChatRequest {
     orderType?: MascotOrderType;
     paymentMethod?: MascotPaymentMethod;
     hasDeliveryGps: boolean;
+    coordinates?: { lat: number; lng: number };
     deliveryAddress?: string;
     currentPage: string;
     hasSeenSummary: boolean;
@@ -314,10 +350,12 @@ export interface MascotChatResponse {
   replyTextHindi: string;       // Clean Devanagari sent to Sarvam TTS
   displayText: string;          // Caption shown in MascotCaptions
   mood: MascotMood;
+  state?: string;               // Authoritative state mirror (e.g. VIEWING_CART, CHECKOUT_TYPE, COLLECT_CUSTOMER_INFO, FINAL_SUMMARY)
   toolCalls: MascotToolCall[];
   quickChips: MascotQuickChip[];
   needsConfirmation: boolean;
   customizationQueue?: MascotCustomizationQueueItem[];
+  categoryPickers?: MascotCategoryPickerCard[];
   workingMemory?: SessionWorkingMemory;
   checkoutFlow?: CheckoutFlowState;
   reconciledCart?: MascotReconciledCartSummary;

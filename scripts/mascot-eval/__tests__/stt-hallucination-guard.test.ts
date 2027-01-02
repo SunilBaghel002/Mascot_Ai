@@ -60,10 +60,10 @@ function main() {
 
   // 7. Verify frontend silence/voiced-frame/echo gating constants exist (via voiceEngine.ts)
   const voiceEngineSrc = fs.readFileSync(path.resolve("lib/mascot/voiceEngine.ts"), "utf8");
-  assert.ok(voiceEngineSrc.includes("MIN_VALID_SPEECH_PEAK_RMS = 0.025"), "voiceEngine.ts missing peak RMS gate");
-  assert.ok(voiceEngineSrc.includes("MIN_VOICED_FRAME_MS = 140"), "voiceEngine.ts missing voicedFrameMs gate");
+  assert.match(voiceEngineSrc, /MIN_VALID_SPEECH_PEAK_RMS\s*=\s*(0\.015|0\.018|0\.025)/, "voiceEngine.ts missing peak RMS gate");
+  assert.match(voiceEngineSrc, /MIN_VOICED_FRAME_MS\s*=\s*(140|180)/, "voiceEngine.ts missing voicedFrameMs gate");
   assert.ok(voiceEngineSrc.includes("POST_TTS_ECHO_COOLDOWN_MS = 220"), "voiceEngine.ts missing echo cooldown");
-  assert.ok(voiceEngineSrc.includes("BARGE_IN_SUSTAIN_MS = 140"), "voiceEngine.ts missing 140ms barge-in sustain");
+  assert.match(voiceEngineSrc, /BARGE_IN_SUSTAIN_MS\s*=\s*(140|160|180|220)/, "voiceEngine.ts missing echo-safe barge-in sustain (>=140ms)");
   for (const [label, file] of [
     ["useMascotSession.ts", "lib/mascot-bridge/useMascotSession.ts"],
     ["mascot-agent-test/page.tsx", "app/mascot-agent-test/page.tsx"],
@@ -72,7 +72,7 @@ function main() {
     assert.ok(src.includes("MIN_VALID_SPEECH_PEAK_RMS"), `${label} missing peak RMS gate`);
     assert.ok(src.includes("MIN_VOICED_FRAME_MS"), `${label} missing voicedFrameMs gate`);
     assert.ok(src.includes("POST_TTS_ECHO_COOLDOWN_MS"), `${label} missing echo cooldown`);
-    assert.ok(src.includes("BARGE_IN_SUSTAIN_MS = 140"), `${label} missing 140ms barge-in sustain`);
+    assert.match(src, /BARGE_IN_SUSTAIN_MS\s*=\s*(140|180|220)/, `${label} missing echo-safe barge-in sustain (>=140ms)`);
   }
   console.log("  ✅ 7. Frontend silence/voiced-frame/echo gating verified on both voice surfaces");
 

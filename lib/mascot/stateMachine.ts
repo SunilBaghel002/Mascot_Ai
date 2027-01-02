@@ -1488,8 +1488,8 @@ export function evaluateStateTransition(
           t.name !== "requestOrderConfirmation"
       );
       replyTextHindi = isLocationSharedAck
-        ? `जी, आपकी लोकेशन मिल गई है! कुल ${grandTotal} रुपये (5% GST सहित) — क्या आप Delivery, Self Pickup या Dine-In चुनेंगे?`
-        : `जी, कुल ${grandTotal} रुपये (5% GST सहित)। ऑर्डर कैसे लेना चाहेंगे — Dine-In, Self Pickup या Delivery?`;
+        ? `जी, आपकी लोकेशन मिल गई है! कुल ${grandTotal} रुपये (5% GST सहित) — आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?`
+        : `जी, कुल ${grandTotal} रुपये (5% GST सहित)। आपको Dine-In चाहिए, या Self Pickup, या फिर Delivery?`;
       displayText = replyTextHindi;
       moodOverride = "speaking";
     } else if (missingPhoneForOrderType) {
