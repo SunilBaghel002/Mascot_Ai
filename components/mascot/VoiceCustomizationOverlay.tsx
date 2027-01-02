@@ -4,12 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
   Minus,
   Plus,
-  Sparkles,
   X,
 } from "lucide-react";
 import { partitionItemAddOns } from "@/lib/mascot/pricing";
@@ -26,10 +22,12 @@ interface VoiceCustomizationOverlayProps {
   onConfirmCard: (queueItemId: string) => void;
   onDismiss: () => void;
   onAllDoneDismiss: () => void;
+  /** Optional layout overrides when hosted inside MascotVoiceModals beside Bunny or /voice-order footer. */
+  hideBackdrop?: boolean;
+  positionClassName?: string;
+  dockAlignClassName?: string;
 }
 
-const AUTO_DISMISS_CELEBRATION_MS = 600;
-const AUTO_DISMISS_FADE_MS = 250;
 const FLASH_HIGHLIGHT_MS = 600;
 
 function formatAddOnLabel(name: string, quantity: number): string {
@@ -39,10 +37,11 @@ function formatAddOnLabel(name: string, quantity: number): string {
 }
 
 /**
- * Compact, Non-Blocking Bottom-Left Voice Customization Dock (NO full-screen blur!):
- * - Leaves the entire store website crisp, visible, and unblurred.
- * - Sits neatly at the bottom-left beside the Pizzo Bot panel (z-[70]).
- * - Automatically dismisses 750ms after all cards complete (300ms smooth fade).
+ * Clean, airy white editorial Customization Sheet:
+ * - No dark header slam, no nested pink boxes, no full-screen blur wall!
+ * - Multi-item orders use sleek pill tabs so only ONE calm, spacious item shows at a time.
+ * - Shows ALL compatible add-ons with crisp hairline rows and live selected-toppings chips.
+ * - Immediately dismisses when all cards complete (no lingering "All Added!" full-screen overlay!).
  */
 export default function VoiceCustomizationOverlay({
   queue,
@@ -55,24 +54,27 @@ export default function VoiceCustomizationOverlay({
   onConfirmCard,
   onDismiss,
   onAllDoneDismiss,
+  hideBackdrop = false,
+  positionClassName = "fixed z-[65] left-3 right-3 bottom-[174px] md:bottom-6 md:left-6 md:right-[236px]",
+  dockAlignClassName = "",
 }: VoiceCustomizationOverlayProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const prevSelectionsRef = useRef<Map<string, string>>(new Map());
+  const onAllDoneDismissRef = useRef(onAllDoneDismiss);
+  onAllDoneDismissRef.current = onAllDoneDismiss;
+  const completedFiredRef = useRef(false);
+
   const [flashKeys, setFlashKeys] = useState<Set<string>>(new Set());
-  const [isFadingOut, setIsFadingOut] = useState(false);
   const [expandedExtras, setExpandedExtras] = useState<Set<string>>(new Set());
 
   const completedCount = queue.filter((q) => q.status === "completed").length;
   const totalCount = queue.length;
   const visibleCards = queue.filter((q) => q.status !== "completed");
   const visibleCount = visibleCards.length;
-  const progressPct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
   const allDone = totalCount > 0 && visibleCount === 0;
-  const activeCardId = visibleCards.find((q) => q.status === "active")?.queueItemId ?? null;
-  const stageTotal = visibleCards.reduce((sum, c) => sum + c.authoritativeLineTotal, 0);
+  const activeCard =
+    visibleCards.find((q) => q.status === "active") ?? visibleCards[0] ?? null;
 
-  // Brief emerald highlight pulse when a size or add-on changes (voice OR touch)
+  // Brief subtle highlight when voice or touch updates a size or add-on
   useEffect(() => {
     const newFlashes: string[] = [];
     for (const card of queue) {
@@ -109,499 +111,333 @@ export default function VoiceCustomizationOverlay({
     return () => window.clearTimeout(timer);
   }, [queue]);
 
-  // Auto-scroll active card smoothly into horizontal view
-  useEffect(() => {
-    if (!activeCardId) return;
-    const cardEl = cardRefs.current.get(activeCardId);
-    if (!cardEl) return;
-    try {
-      cardEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-    } catch {
-      // ignore
-    }
-  }, [activeCardId]);
-
-  // Auto-dismiss 750ms after final card completes (300ms fade-out)
+  // Dismiss cleanly once when all cards finish (never resets timer on re-render!)
   useEffect(() => {
     if (!allDone) {
-      setIsFadingOut(false);
+      completedFiredRef.current = false;
       return;
     }
-    const fadeTimer = window.setTimeout(() => {
-      setIsFadingOut(true);
-    }, AUTO_DISMISS_CELEBRATION_MS);
-    const dismissTimer = window.setTimeout(() => {
-      onAllDoneDismiss();
-    }, AUTO_DISMISS_CELEBRATION_MS + AUTO_DISMISS_FADE_MS);
-    return () => {
-      window.clearTimeout(fadeTimer);
-      window.clearTimeout(dismissTimer);
-    };
-  }, [allDone, onAllDoneDismiss]);
+    if (completedFiredRef.current) return;
+    completedFiredRef.current = true;
+    const t = window.setTimeout(() => {
+      onAllDoneDismissRef.current();
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [allDone]);
 
   if (totalCount === 0) return null;
 
-  const isScrollableRow = visibleCount >= 3;
-  const dockMaxWidthClass =
-    allDone
-      ? "md:max-w-[300px]"
-      : visibleCount === 1
-        ? "md:max-w-[380px]"
-        : visibleCount === 2
-          ? "md:max-w-[660px]"
-          : "md:max-w-[940px]";
+  if (allDone) {
+    return (
+      <div className={`${positionClassName} pointer-events-none`}>
+        <div
+          className={`pointer-events-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-warm-900 text-white text-xs font-bold shadow-[0_14px_32px_-8px_rgba(28,25,23,0.4)] ${dockAlignClassName}`}
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>All items added to cart</span>
+        </div>
+      </div>
+    );
+  }
 
-  const scrollByCards = (dir: -1 | 1) => {
-    scrollContainerRef.current?.scrollBy({ left: dir * 300, behavior: "smooth" });
+  if (!activeCard) return null;
+
+  const baseVariantPrice =
+    activeCard.availableVariants.find((v) => v.id === activeCard.selectedVariantId)
+      ?.fullPrice ?? activeCard.authoritativeUnitPrice;
+  const { customizations, additionals } = partitionItemAddOns(
+    activeCard.availableAddOnsForCurrentVariant
+  );
+  const extrasOpen = expandedExtras.has(activeCard.queueItemId);
+
+  const renderAddOnRow = (
+    ao: (typeof activeCard.availableAddOnsForCurrentVariant)[number]
+  ) => {
+    const sel = activeCard.selectedAddOns.find((s) => s.addOnId === ao.addOnId);
+    const qty = sel?.quantity ?? 0;
+    const isSelected = qty > 0;
+    const flashing = flashKeys.has(`a:${activeCard.queueItemId}:${ao.addOnId}`);
+    return (
+      <div
+        key={ao.addOnId}
+        className={`flex items-center justify-between gap-3 py-2.5 border-b border-[#f1ebe0] last:border-b-0 transition-colors ${
+          flashing ? "bg-emerald-50/70 -mx-2 px-2 rounded-xl" : ""
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-semibold text-warm-900 leading-tight truncate">
+            {isSelected && qty === 2 ? `Double ${ao.name}` : ao.name}
+          </p>
+          <p
+            className={`text-[11px] font-medium tabular-nums mt-0.5 ${
+              isSelected ? "text-emerald-700 font-semibold" : "text-warm-500"
+            }`}
+          >
+            {isSelected ? `+₹${ao.unitPrice * qty} (${qty}×)` : `+₹${ao.unitPrice}`}
+          </p>
+        </div>
+
+        {isSelected ? (
+          <div className="flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 rounded-full px-1 py-0.5 shrink-0">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                onChangeAddOnQty(activeCard.queueItemId, ao.addOnId, qty - 1);
+              }}
+              aria-label={`Remove one ${ao.name}`}
+              className="w-6 h-6 rounded-full text-emerald-800 hover:bg-emerald-100 flex items-center justify-center cursor-pointer disabled:opacity-50"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <span className="w-4 text-center text-xs font-extrabold tabular-nums text-emerald-900">
+              {qty}
+            </span>
+            <button
+              type="button"
+              disabled={disabled || qty >= 5}
+              onClick={(e) => {
+                e.stopPropagation();
+                onChangeAddOnQty(activeCard.queueItemId, ao.addOnId, qty + 1);
+              }}
+              aria-label={`Add one more ${ao.name}`}
+              className="w-6 h-6 rounded-full bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center cursor-pointer disabled:opacity-40"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={(e) => {
+              e.stopPropagation();
+              onChangeAddOnQty(activeCard.queueItemId, ao.addOnId, 1);
+            }}
+            className="shrink-0 h-7 px-3 rounded-full bg-[#f6f1e8] hover:bg-warm-900 hover:text-white text-[11px] font-bold text-warm-800 cursor-pointer transition-colors disabled:opacity-50"
+          >
+            + Add
+          </button>
+        )}
+      </div>
+    );
   };
 
   return (
     <>
-      {/* Voice-only Glassmorphism blur backdrop (z-[60]) keeping 3D Mascot (z-[70]) crisp & unblurred! */}
-      <div
-        aria-hidden="true"
-        className={`fixed inset-0 z-[60] bg-slate-950/20 backdrop-blur-md pointer-events-none transition-opacity duration-300 ${
-          isFadingOut ? "opacity-0" : "opacity-100"
-        }`}
-      />
+      {!hideBackdrop && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[60] bg-warm-950/15 backdrop-blur-[2px] pointer-events-none"
+        />
+      )}
       <section
         aria-label="Voice customization cards"
-        className={`fixed z-[65] left-3 right-3 bottom-[174px] md:bottom-6 md:left-6 md:right-[236px] pointer-events-none transition-all duration-300 ease-out ${
-          isFadingOut ? "opacity-0 translate-y-2" : "opacity-100 translate-y-0"
-        }`}
+        className={`${positionClassName} pointer-events-none transition-all duration-200 ease-out`}
       >
         <div
-          className={`pointer-events-auto w-full ${dockMaxWidthClass} rounded-2xl bg-white/90 backdrop-blur-xl border border-white/70 shadow-[0_20px_54px_-14px_rgba(15,23,42,0.34)] overflow-hidden`}
+          data-queue-status={activeCard.status}
+          className={`pointer-events-auto w-full md:max-w-[416px] ${dockAlignClassName} rounded-3xl bg-white border border-[#e9e0d2] shadow-[0_22px_56px_-14px_rgba(28,25,23,0.22)] overflow-hidden`}
         >
-        {/* Compact Sleek Dock Header */}
-        <div className="relative px-3.5 py-2.5 border-b border-slate-100 bg-gradient-to-r from-white via-slate-50/80 to-white flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-extrabold shrink-0 transition-colors ${
-                allDone ? "bg-emerald-600 text-white" : "bg-rose-500 text-white"
-              }`}
-            >
-              {allDone ? (
-                <CheckCircle2 className="w-3 h-3" />
-              ) : (
-                <Sparkles className="w-3 h-3" />
-              )}
-              {allDone ? "All Added!" : `${completedCount}/${totalCount}`}
-            </span>
-            <p className="text-[12.5px] font-extrabold text-slate-900 truncate">
-              {allDone ? "Sare items cart me jud gaye" : "Customize your order"}
-            </p>
+          {/* Airy White Header */}
+          <div className="px-5 pt-4 pb-3 border-b border-[#f1ebe0] space-y-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[17px] font-extrabold text-warm-900 leading-tight truncate">
+                    {activeCard.itemQuantity > 1 ? `${activeCard.itemQuantity}× ` : ""}
+                    {activeCard.itemName}
+                  </h3>
+                  {(isVoiceActive || isSpeaking) && (
+                    <span
+                      title="Listening / Speaking"
+                      className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"
+                    />
+                  )}
+                </div>
+                <p className="text-[12px] font-medium text-warm-500 mt-0.5 tabular-nums">
+                  {activeCard.selectedVariantName
+                    ? `${activeCard.selectedVariantName} · ₹${activeCard.authoritativeLineTotal}`
+                    : `Pick a size · from ₹${activeCard.authoritativeLineTotal}`}
+                  {activeCard.selectedAddOns.length > 0 &&
+                    ` (base ₹${baseVariantPrice})`}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Close customization"
+                className="w-8 h-8 rounded-full bg-[#f6f1e8] hover:bg-[#ebe3d5] text-warm-700 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Clean Item Tabs when 2+ items are queued */}
+            {totalCount >= 2 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-hide">
+                {visibleCards.map((card, i) => {
+                  const isCurrent = card.queueItemId === activeCard.queueItemId;
+                  return (
+                    <button
+                      key={card.queueItemId}
+                      type="button"
+                      onClick={() => onFocusCard?.(card.queueItemId)}
+                      className={`shrink-0 px-3 py-1 rounded-full text-[11px] font-bold transition-colors cursor-pointer ${
+                        isCurrent
+                          ? "bg-warm-900 text-white"
+                          : "bg-[#f6f1e8] text-warm-600 hover:bg-[#ebe3d5]"
+                      }`}
+                    >
+                      {completedCount + i + 1}. {card.itemName}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {totalCount >= 2 && (
-              <div className="hidden sm:flex items-center gap-1">
-                {queue.map((c, idx) => (
-                  <button
-                    key={`pill-${c.queueItemId}`}
-                    type="button"
-                    onClick={() => {
-                      if (c.status === "pending") onFocusCard?.(c.queueItemId);
-                      cardRefs.current.get(c.queueItemId)?.scrollIntoView({
-                        behavior: "smooth",
-                        inline: "center",
-                        block: "nearest",
-                      });
-                    }}
-                    className={`w-5 h-5 rounded-full text-[9.5px] font-extrabold transition-colors cursor-pointer ${
-                      c.status === "completed"
-                        ? "bg-emerald-500 text-white"
-                        : c.status === "active"
-                          ? "bg-rose-500 text-white"
-                          : "bg-slate-200/80 text-slate-600 hover:bg-slate-300"
-                    }`}
+          {/* Spacious Clean Body */}
+          <div className="px-5 py-4 space-y-4 max-h-[52vh] overflow-y-auto">
+            {/* Sizes */}
+            {activeCard.availableVariants.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-warm-500">
+                  Size
+                </p>
+                <div
+                  className={`grid gap-2 ${
+                    activeCard.availableVariants.length === 2
+                      ? "grid-cols-2"
+                      : "grid-cols-3"
+                  }`}
+                >
+                  {activeCard.availableVariants.map((v) => {
+                    const selected = activeCard.selectedVariantId === v.id;
+                    const flashing = flashKeys.has(
+                      `v:${activeCard.queueItemId}:${v.id}`
+                    );
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => onSelectVariant(activeCard.queueItemId, v.id)}
+                        className={`py-2.5 px-2 rounded-2xl text-center transition-all cursor-pointer disabled:opacity-50 ${
+                          selected
+                            ? "bg-warm-900 text-white shadow-sm"
+                            : "bg-[#f6f1e8] text-warm-800 hover:bg-[#ece4d6]"
+                        } ${flashing ? "ring-2 ring-emerald-400" : ""}`}
+                      >
+                        <span className="block text-xs font-bold leading-tight truncate">
+                          {v.name}
+                        </span>
+                        <span
+                          className={`block text-[11px] font-semibold tabular-nums mt-0.5 ${
+                            selected ? "text-warm-300" : "text-warm-500"
+                          }`}
+                        >
+                          ₹{v.fullPrice}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Selected Add-ons Summary Chips */}
+            {activeCard.selectedAddOns.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {activeCard.selectedAddOns.map((ao) => (
+                  <span
+                    key={`sel-${ao.addOnId}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800"
                   >
-                    {c.status === "completed" ? "✓" : idx + 1}
-                  </button>
+                    <Check className="w-3 h-3 stroke-[2.5]" />
+                    {formatAddOnLabel(ao.name, ao.quantity)} · +₹{ao.lineTotal}
+                  </span>
                 ))}
               </div>
             )}
 
-            {!allDone && (
-              <span className="text-[11px] font-black text-slate-900 bg-slate-100 px-2 py-0.5 rounded-lg tabular-nums">
-                ₹{stageTotal}
-              </span>
-            )}
+            {/* Add-ons (ALL compatible toppings, hairline rows) */}
+            {customizations.length === 0 && additionals.length === 0 ? (
+              activeCard.needsVariant ? (
+                <p className="text-xs font-medium text-warm-500 text-center py-3 bg-[#faf6ef] rounded-2xl">
+                  Select a size above to see available toppings &amp; add-ons
+                </p>
+              ) : null
+            ) : (
+              <div className="space-y-2">
+                {customizations.length > 0 && (
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-warm-500 mb-1">
+                      Add-ons &amp; Toppings ({customizations.length})
+                    </p>
+                    <div className="divide-y divide-[#f1ebe0]">
+                      {customizations.map(renderAddOnRow)}
+                    </div>
+                  </div>
+                )}
 
-            {isScrollableRow && (
-              <div className="hidden sm:flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => scrollByCards(-1)}
-                  aria-label="Scroll cards left"
-                  className="w-6 h-6 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => scrollByCards(1)}
-                  aria-label="Scroll cards right"
-                  className="w-6 h-6 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
+                {additionals.length > 0 && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpandedExtras((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(activeCard.queueItemId))
+                            next.delete(activeCard.queueItemId);
+                          else next.add(activeCard.queueItemId);
+                          return next;
+                        });
+                      }}
+                      className="w-full flex items-center justify-between py-2 text-[11.5px] font-bold text-warm-600 hover:text-warm-900 cursor-pointer transition-colors"
+                    >
+                      <span>Pairings &amp; Extras ({additionals.length})</span>
+                      <span className="text-primary">
+                        {extrasOpen ? "Hide" : "Show"}
+                      </span>
+                    </button>
+                    {extrasOpen && (
+                      <div className="divide-y divide-[#f1ebe0]">
+                        {additionals.map(renderAddOnRow)}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
+          </div>
 
+          {/* Crisp Single-Action Footer */}
+          <div className="px-5 py-3.5 border-t border-[#f1ebe0] bg-[#fcfaf7]">
             <button
               type="button"
-              onClick={onDismiss}
-              aria-label="Close customization cards"
-              className="w-6 h-6 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+              disabled={disabled || activeCard.needsVariant}
+              onClick={() => onConfirmCard(activeCard.queueItemId)}
+              className={`w-full h-11 rounded-2xl text-[13px] font-bold flex items-center justify-center gap-1.5 transition-all ${
+                activeCard.needsVariant
+                  ? "bg-[#ede7dc] text-warm-500 cursor-not-allowed"
+                  : "bg-primary hover:bg-[#c8142f] text-white shadow-sm cursor-pointer disabled:opacity-60"
+              }`}
             >
-              <X className="w-3.5 h-3.5" />
+              {activeCard.needsVariant ? (
+                <span>Choose a size to add</span>
+              ) : (
+                <>
+                  <Check className="w-4 h-4 stroke-[2.5]" />
+                  <span>Add to Cart · ₹{activeCard.authoritativeLineTotal}</span>
+                </>
+              )}
             </button>
           </div>
-
-          {/* Slim integrated progress line */}
-          <div className="absolute bottom-0 inset-x-0 h-[2.5px] bg-slate-100">
-            <div
-              className="h-full transition-all duration-300 ease-out"
-              style={{
-                width: `${progressPct}%`,
-                backgroundColor: allDone || completedCount > 0 ? "#10b981" : "#f43f5e",
-              }}
-            />
-          </div>
         </div>
-
-        {/* Completed cards disappear immediately — only incomplete cards are shown! */}
-        {!allDone && (
-          <div
-            ref={scrollContainerRef}
-            className={`p-2.5 gap-2.5 items-stretch ${
-              visibleCount === 1
-                ? "grid grid-cols-1"
-                : visibleCount === 2
-                  ? "flex overflow-x-auto sm:grid sm:grid-cols-2"
-                  : "flex overflow-x-auto snap-x snap-mandatory"
-            }`}
-          >
-            {visibleCards.map((card) => {
-              const index = queue.findIndex((q) => q.queueItemId === card.queueItemId);
-              const isActive = card.status === "active";
-              const isDone = false;
-              const baseVariantPrice =
-                card.availableVariants.find((v) => v.id === card.selectedVariantId)?.fullPrice ??
-                card.authoritativeUnitPrice;
-
-              return (
-                <article
-                  key={card.queueItemId}
-                  ref={(el) => {
-                    if (el) cardRefs.current.set(card.queueItemId, el);
-                    else cardRefs.current.delete(card.queueItemId);
-                  }}
-                  data-queue-status={card.status}
-                  onClick={() => {
-                    if (card.status === "pending") onFocusCard?.(card.queueItemId);
-                  }}
-                  className={`snap-start flex flex-col rounded-2xl border transition-all duration-200 ${
-                    visibleCount === 1
-                      ? "w-full"
-                      : visibleCount === 2
-                        ? "shrink-0 w-[268px] sm:w-auto"
-                        : "shrink-0 w-[274px]"
-                  } ${
-                    isActive
-                      ? "bg-white border-rose-400 ring-1 ring-rose-400/40 shadow-md"
-                      : "bg-slate-50/90 border-slate-200 hover:border-slate-300 hover:bg-white cursor-pointer"
-                  }`}
-                >
-                {/* Card Header */}
-                <div
-                  className={`px-3 pt-2.5 pb-2 border-b rounded-t-[15px] flex items-start justify-between gap-2 ${
-                    isDone
-                      ? "bg-emerald-100/50 border-emerald-200/70"
-                      : isActive
-                        ? "bg-rose-50/70 border-rose-100"
-                        : "bg-slate-100/60 border-slate-200/60"
-                  }`}
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <span
-                      className={`inline-flex items-center gap-1 text-[9.5px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded-full ${
-                        isDone
-                          ? "bg-emerald-600 text-white"
-                          : isActive
-                            ? "bg-rose-500 text-white"
-                            : "bg-slate-200 text-slate-600"
-                      }`}
-                    >
-                      {isDone ? (
-                        <>
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                          Added
-                        </>
-                      ) : isActive ? (
-                        <>
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full bg-white ${
-                              isVoiceActive || isSpeaking ? "animate-ping" : "animate-pulse"
-                            }`}
-                          />
-                          {totalCount === 1 ? "Active" : `${index + 1}/${totalCount} · Active`}
-                        </>
-                      ) : (
-                        <>
-                          <Clock className="w-2.5 h-2.5" />
-                          Up Next
-                        </>
-                      )}
-                    </span>
-                    <h4
-                      className={`text-[12.5px] font-extrabold leading-snug line-clamp-2 ${
-                        isDone ? "text-emerald-950" : "text-slate-900"
-                      }`}
-                    >
-                      {card.itemQuantity > 1 ? `${card.itemQuantity}× ` : ""}
-                      {card.itemName}
-                    </h4>
-                  </div>
-
-                  {isDone ? (
-                    <div className="w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                      <Check className="w-3.5 h-3.5 stroke-[3]" />
-                    </div>
-                  ) : (
-                    <p className="text-[13.5px] font-black text-slate-900 tabular-nums shrink-0 leading-tight">
-                      ₹{card.authoritativeLineTotal}
-                    </p>
-                  )}
-                </div>
-
-                {/* Card Body */}
-                <div className="p-2.5 flex flex-col gap-2 flex-1">
-                  {isDone ? (
-                    <div className="flex flex-col gap-1.5 mt-auto">
-                      <div className="rounded-xl bg-white/90 border border-emerald-200 px-2.5 py-2 space-y-1">
-                        <div className="flex items-center justify-between text-[11px] font-bold text-emerald-950">
-                          <span>
-                            {card.selectedVariantName
-                              ? `${card.selectedVariantName} Size`
-                              : "Standard"}
-                          </span>
-                          <span className="tabular-nums">₹{baseVariantPrice}</span>
-                        </div>
-                        <p className="text-[10.5px] font-medium text-emerald-700 leading-snug">
-                          {card.selectedAddOns.length > 0
-                            ? card.selectedAddOns
-                                .map((a) => `${formatAddOnLabel(a.name, a.quantity)} (+₹${a.lineTotal})`)
-                                .join(" · ")
-                            : "Plain — no extra toppings"}
-                        </p>
-                      </div>
-                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white text-[10.5px] font-extrabold">
-                        <span className="flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3" />
-                          In Cart
-                        </span>
-                        <span className="tabular-nums">₹{card.authoritativeLineTotal}</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      {/* Size Pills */}
-                      {card.availableVariants.length > 0 && (
-                        <div
-                          className={`grid gap-1.5 ${
-                            card.availableVariants.length === 2 ? "grid-cols-2" : "grid-cols-3"
-                          }`}
-                        >
-                          {card.availableVariants.map((v) => {
-                            const selected = card.selectedVariantId === v.id;
-                            const flashing = flashKeys.has(`v:${card.queueItemId}:${v.id}`);
-                            return (
-                              <button
-                                key={v.id}
-                                type="button"
-                                disabled={disabled}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onSelectVariant(card.queueItemId, v.id);
-                                }}
-                                className={`px-1.5 py-1.5 rounded-xl border text-center transition-all cursor-pointer disabled:opacity-50 ${
-                                  selected
-                                    ? "bg-rose-500 text-white border-rose-500 shadow-xs"
-                                    : "bg-slate-50 text-slate-800 border-slate-200 hover:border-rose-300 hover:bg-white"
-                                } ${flashing ? "ring-2 ring-emerald-400" : ""}`}
-                              >
-                                <span className="block text-[10.5px] font-extrabold leading-tight truncate">
-                                  {v.name}
-                                </span>
-                                <span
-                                  className={`block text-[10px] font-bold tabular-nums ${
-                                    selected ? "text-white/90" : "text-slate-500"
-                                  }`}
-                                >
-                                  ₹{v.fullPrice}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {/* Real In-Item Customizations ONLY (cross-sell Ice Cream / Oreo / Fries kept separate!) */}
-                      {(() => {
-                        const { customizations, additionals } = partitionItemAddOns(
-                          card.availableAddOnsForCurrentVariant
-                        );
-                        const extrasOpen = expandedExtras.has(card.queueItemId);
-                        const renderAddOnRow = (ao: (typeof card.availableAddOnsForCurrentVariant)[number]) => {
-                          const sel = card.selectedAddOns.find((s) => s.addOnId === ao.addOnId);
-                          const qty = sel?.quantity ?? 0;
-                          const isSelected = qty > 0;
-                          const flashing = flashKeys.has(`a:${card.queueItemId}:${ao.addOnId}`);
-                          return (
-                            <div
-                              key={ao.addOnId}
-                              className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl border transition-all ${
-                                isSelected
-                                  ? "bg-emerald-50 border-emerald-400 text-emerald-950"
-                                  : "bg-slate-50/80 border-slate-200/80 text-slate-800 hover:bg-white"
-                              } ${flashing ? "ring-2 ring-emerald-400" : ""}`}
-                            >
-                              <div className="min-w-0">
-                                <p className="text-[10.5px] font-bold leading-tight truncate">
-                                  {isSelected && qty === 2 ? `Double ${ao.name}` : ao.name}
-                                </p>
-                                <p
-                                  className={`text-[9.5px] font-semibold tabular-nums ${
-                                    isSelected ? "text-emerald-700" : "text-slate-500"
-                                  }`}
-                                >
-                                  {isSelected
-                                    ? `+₹${ao.unitPrice * qty} (${qty}×)`
-                                    : `+₹${ao.unitPrice}`}
-                                </p>
-                              </div>
-
-                              {isSelected ? (
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    disabled={disabled}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onChangeAddOnQty(card.queueItemId, ao.addOnId, qty - 1);
-                                    }}
-                                    aria-label={`Remove one ${ao.name}`}
-                                    className="w-5 h-5 rounded-md bg-white border border-emerald-300 text-emerald-700 hover:bg-emerald-100 flex items-center justify-center cursor-pointer disabled:opacity-50"
-                                  >
-                                    <Minus className="w-2.5 h-2.5" />
-                                  </button>
-                                  <span className="w-3.5 text-center text-[10.5px] font-extrabold tabular-nums">
-                                    {qty}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    disabled={disabled || qty >= 5}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onChangeAddOnQty(card.queueItemId, ao.addOnId, qty + 1);
-                                    }}
-                                    aria-label={`Add one more ${ao.name}`}
-                                    className="w-5 h-5 rounded-md bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center cursor-pointer disabled:opacity-40"
-                                  >
-                                    <Plus className="w-2.5 h-2.5" />
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={disabled}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onChangeAddOnQty(card.queueItemId, ao.addOnId, 1);
-                                  }}
-                                  className="shrink-0 px-2 py-0.5 rounded-lg bg-white border border-slate-200 hover:border-rose-400 hover:text-rose-600 text-[10px] font-extrabold text-slate-700 cursor-pointer disabled:opacity-50"
-                                >
-                                  + Add
-                                </button>
-                              )}
-                            </div>
-                          );
-                        };
-
-                        if (customizations.length === 0 && additionals.length === 0) {
-                          return card.needsVariant ? (
-                            <p className="text-[10.5px] font-medium text-slate-400 bg-slate-50 border border-dashed border-slate-200 rounded-xl px-2.5 py-1.5 text-center">
-                              Size चुनते ही options दिखेंगी
-                            </p>
-                          ) : null;
-                        }
-
-                        return (
-                          <div className="space-y-1.5">
-                            {customizations.length > 0 && (
-                              <div className="space-y-1 max-h-[126px] overflow-y-auto pr-0.5">
-                                {customizations.slice(0, 8).map(renderAddOnRow)}
-                              </div>
-                            )}
-
-                            {additionals.length > 0 && (
-                              <div className="pt-1 border-t border-dashed border-slate-200">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setExpandedExtras((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has(card.queueItemId)) next.delete(card.queueItemId);
-                                      else next.add(card.queueItemId);
-                                      return next;
-                                    });
-                                  }}
-                                  className="w-full flex items-center justify-between px-2 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 text-[10px] font-bold text-slate-600 cursor-pointer transition-colors"
-                                >
-                                  <span>Additional / Pairings ({additionals.length})</span>
-                                  <span>{extrasOpen ? "Hide" : "Show"}</span>
-                                </button>
-                                {extrasOpen && (
-                                  <div className="mt-1 space-y-1 max-h-[96px] overflow-y-auto pr-0.5">
-                                    {additionals.slice(0, 6).map(renderAddOnRow)}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })()}
-
-                      {/* Add to Cart CTA */}
-                      <button
-                        type="button"
-                        disabled={disabled || card.needsVariant}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onConfirmCard(card.queueItemId);
-                        }}
-                        className={`mt-auto w-full py-2 rounded-xl text-[11.5px] font-extrabold flex items-center justify-center gap-1 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                          isActive
-                            ? "bg-rose-500 hover:bg-rose-600 text-white shadow-sm"
-                            : "bg-slate-900 hover:bg-black text-white"
-                        }`}
-                      >
-                        <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                        Add · ₹{card.authoritativeLineTotal}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-          </div>
-        )}
-      </div>
-    </section>
+      </section>
     </>
   );
 }

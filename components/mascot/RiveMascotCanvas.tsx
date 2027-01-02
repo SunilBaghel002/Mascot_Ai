@@ -1,8 +1,20 @@
 "use client";
 
-import { useEffect } from "react";
-import { useRive, useStateMachineInput, Layout, Fit, Alignment } from "@rive-app/react-canvas";
+import { useEffect, useRef } from "react";
+import {
+  useRive,
+  useStateMachineInput,
+  Layout,
+  Fit,
+  Alignment,
+  RuntimeLoader,
+} from "@rive-app/react-canvas";
 import { MASCOT_MOOD_INDEX, type MascotMood } from "@/types/mascot";
+
+// Serve rive.wasm locally from public/rive/ instead of waiting on external unpkg CDN.
+if (typeof window !== "undefined") {
+  RuntimeLoader.setWasmUrl("/rive/rive.wasm");
+}
 
 const ARTBOARD_NAME = "HelloPizzaMascot";
 const STATE_MACHINE_NAME = "MascotStateMachine";
@@ -26,6 +38,7 @@ export default function RiveMascotCanvas({
   onLoadError,
   className = "",
 }: RiveMascotCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const { rive, RiveComponent } = useRive({
     src,
     artboard: ARTBOARD_NAME,
@@ -42,6 +55,28 @@ export default function RiveMascotCanvas({
       onLoadError?.();
     },
   });
+
+  // Keep canvas drawing surface crisp at Retina DPR (capped at 3x for mobile GPU safety).
+  useEffect(() => {
+    if (!rive) return;
+    const syncResolution = () => {
+      try {
+        const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 3);
+        rive.resizeDrawingSurfaceToCanvas(dpr);
+      } catch {
+        // Ignore disposed WASM handle during HMR / unmount
+      }
+    };
+    syncResolution();
+    const el = containerRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncResolution) : null;
+    if (el && ro) ro.observe(el);
+    window.addEventListener("resize", syncResolution);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncResolution);
+    };
+  }, [rive]);
 
   const moodInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "mood");
   const mouthInput = useStateMachineInput(rive, STATE_MACHINE_NAME, "mouthOpen");
@@ -86,7 +121,7 @@ export default function RiveMascotCanvas({
   }, [isMicActive, micInput]);
 
   return (
-    <div className={`relative w-full h-full ${className}`}>
+    <div ref={containerRef} className={`relative w-full h-full ${className}`}>
       <RiveComponent className="w-full h-full" />
     </div>
   );

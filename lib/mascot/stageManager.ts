@@ -146,20 +146,21 @@ export function resolveNextActiveStage(
     };
   }
 
-  // 2b. Incomplete customization cards take priority over cart/checkout stages
-  if (hasIncompleteCard) {
-    return {
-      type: "voice_cards",
-      openedAt: currentStage.type === "voice_cards" ? currentStage.openedAt : nowMs,
-    };
-  }
-
-  // 3. Explicit read-only Cart view ("कार्ट शो करो" / "कार्ड दिखा दीजिए" / openCart)
+  // 2b. Explicit read-only Cart view ("कार्ट शो करो" / "कार्ड दिखा दीजिए" / openCart)
+  // Always honor an explicit openCart / VIEWING_CART request above stale incomplete cards!
   if (hasOpenCart || stateUpper === "VIEWING_CART") {
     return {
       type: "cart_view",
       openedAt: nowMs,
       revision: nextRevision(currentStage, "cart_view"),
+    };
+  }
+
+  // 2c. Incomplete customization cards take priority over checkout stages
+  if (hasIncompleteCard) {
+    return {
+      type: "voice_cards",
+      openedAt: currentStage.type === "voice_cards" ? currentStage.openedAt : nowMs,
     };
   }
 

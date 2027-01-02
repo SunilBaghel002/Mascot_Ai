@@ -16,11 +16,9 @@ interface VoiceCartOverlayProps {
 }
 
 /**
- * Pure Read-Only Frosted Glassmorphism Cart Modal (rendered inside shared z-[65] stage):
- * - Zero internal backdrop (shared single z-[60] backdrop in Mascot3DWidget prevents flicker!).
- * - Opens instantaneously on "कार्ट शो करो" / "cart dikhao" / "कार्ड दिखाओ"
- *   with ZERO checkout hijacking and ZERO Dine-In/Pickup loop.
- * - Live synced directly with store/cart.ts + authoritative line totals.
+ * Clean, airy white editorial Cart Sheet:
+ * - Zero heavy dark header, zero nested box-in-box clutter, crisp hairline rows.
+ * - Prominent emerald add-on chips and explicit Base + Add-ons price breakdown.
  */
 export default function VoiceCartOverlay({
   items,
@@ -42,36 +40,31 @@ export default function VoiceCartOverlay({
       aria-label="Your Cart"
       data-cart-revision={revision}
       data-testid="voice-cart-overlay"
-      className="pointer-events-auto w-full rounded-[28px] bg-white/92 backdrop-blur-xl border border-white/75 shadow-[0_24px_64px_rgba(15,23,42,0.28)] overflow-hidden transition-all duration-200"
+      className="pointer-events-auto w-full rounded-3xl bg-white border border-[#e9e0d2] shadow-[0_22px_56px_-14px_rgba(28,25,23,0.22)] overflow-hidden transition-all duration-200"
     >
-      {/* Header */}
-      <div className="px-5 py-3.5 border-b border-slate-200/70 bg-gradient-to-r from-white/80 via-rose-50/50 to-white/80 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-2xl bg-gradient-to-br from-rose-500 to-rose-600 text-white flex items-center justify-center shadow-sm shrink-0">
-            <ShoppingBag className="w-4 h-4" />
-          </span>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-extrabold text-slate-900 leading-tight">
-                Your Cart
-              </h3>
-              <span className="px-2 py-0.5 rounded-full bg-rose-100/90 text-rose-700 text-[10.5px] font-extrabold tabular-nums">
-                {itemCount} {itemCount === 1 ? "item" : "items"}
-              </span>
-            </div>
-            <p className="text-[11px] font-medium text-slate-500">
-              {itemCount === 0
-                ? "Empty cart — bolkar order karein"
-                : `Subtotal ₹${subtotal} · excl. GST`}
-            </p>
+      {/* Airy Header */}
+      <div className="px-5 py-4 border-b border-[#f1ebe0] flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[17px] font-extrabold text-warm-900 leading-tight">
+              Your Cart
+            </h3>
+            <span className="px-2 py-0.5 rounded-full bg-[#f6f1e8] text-warm-700 text-[11px] font-bold tabular-nums">
+              {itemCount} {itemCount === 1 ? "item" : "items"}
+            </span>
           </div>
+          <p className="text-[12px] font-medium text-warm-500 mt-0.5">
+            {itemCount === 0
+              ? "Empty — tell Bunny what you'd like to order"
+              : `Subtotal ₹${subtotal} · excl. GST`}
+          </p>
         </div>
 
         <button
           type="button"
           onClick={onClose}
           aria-label="Close cart"
-          className="w-8 h-8 rounded-full bg-slate-100/90 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer transition-colors"
+          className="w-8 h-8 rounded-full bg-[#f6f1e8] hover:bg-[#ebe3d5] text-warm-700 flex items-center justify-center cursor-pointer transition-colors"
         >
           <X className="w-4 h-4" />
         </button>
@@ -80,72 +73,101 @@ export default function VoiceCartOverlay({
       {/* Body */}
       {items.length === 0 ? (
         <div className="px-6 py-10 text-center space-y-2">
-          <div className="w-12 h-12 rounded-2xl bg-slate-100 flex items-center justify-center mx-auto">
-            <ShoppingBag className="w-6 h-6 text-slate-400" />
+          <div className="w-12 h-12 rounded-2xl bg-[#f6f1e8] flex items-center justify-center mx-auto">
+            <ShoppingBag className="w-5 h-5 text-warm-500" />
           </div>
-          <p className="text-sm font-extrabold text-slate-800">
-            कार्ट खाली है
-          </p>
-          <p className="text-xs text-slate-500">
-            बोलकर कुछ भी ऑर्डर करें — पिज़्ज़ा, बर्गर, ड्रिंक्स या साइड्स!
+          <p className="text-sm font-bold text-warm-900">Your cart is empty</p>
+          <p className="text-xs text-warm-500">
+            Speak or tap any item from the menu to add it.
           </p>
         </div>
       ) : (
         <>
-          <div className="max-h-[42vh] overflow-y-auto p-3.5 space-y-2.5">
+          <div className="max-h-[46vh] overflow-y-auto px-5 divide-y divide-[#f1ebe0]">
             {items.map((item, idx) => {
               const isLatest = highlightLatest && idx === items.length - 1;
+              const addOnsUnitSum =
+                Math.round(
+                  item.addOns.reduce(
+                    (s, a) => s + a.price * Math.max(1, a.quantity || 1),
+                    0
+                  ) * 100
+                ) / 100;
               return (
-                <div
-                  key={item.cartItemId}
-                  className={`rounded-2xl border px-3.5 py-3 flex items-start justify-between gap-3 transition-colors ${
-                    isLatest
-                      ? "bg-emerald-50/80 border-emerald-300/90"
-                      : "bg-white/75 border-slate-200/80"
-                  }`}
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <p className="text-[13px] font-extrabold text-slate-900 leading-snug">
-                        {item.name}
-                      </p>
-                      {item.variantName && (
-                        <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-600">
-                          {item.variantName}
-                        </span>
+                <div key={item.cartItemId} className="py-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-[13.5px] font-bold text-warm-900 leading-snug">
+                          {item.name}
+                        </p>
+                        {item.variantName && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#f6f1e8] text-[10.5px] font-semibold text-warm-700">
+                            {item.variantName}
+                          </span>
+                        )}
+                        {isLatest && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                            New
+                          </span>
+                        )}
+                      </div>
+
+                      {item.addOns.length > 0 ? (
+                        <p className="text-[11px] font-medium text-warm-500 tabular-nums mt-0.5">
+                          Base ₹{item.unitPrice} + Add-ons ₹{addOnsUnitSum}
+                          {item.quantity > 1 ? ` × ${item.quantity}` : ""}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] font-medium text-warm-400 mt-0.5">
+                          No add-ons
+                        </p>
                       )}
                     </div>
-                    {item.addOns.length > 0 && (
-                      <p className="text-[11px] font-semibold text-emerald-700 leading-snug">
-                        +{" "}
-                        {item.addOns
-                          .map((a) => {
-                            const q = Math.max(1, a.quantity || 1);
-                            const lt = Math.round(a.price * q * 100) / 100;
-                            if (q === 2) return `Double ${a.name} ×2 (+₹${lt})`;
-                            if (q > 2) return `${a.name} ×${q} (+₹${lt})`;
-                            return `${a.name} (+₹${lt})`;
-                          })
-                          .join(", ")}
-                      </p>
-                    )}
-                  </div>
 
-                  <div className="flex flex-col items-end gap-2 shrink-0">
-                    <span className="text-[13px] font-black text-slate-900 tabular-nums">
+                    <span className="text-[14px] font-extrabold text-warm-900 tabular-nums shrink-0">
                       ₹{item.totalPrice}
                     </span>
-                    <div className="flex items-center gap-1">
+                  </div>
+
+                  {/* Prominent Add-Ons Chip Row */}
+                  {item.addOns.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {item.addOns.map((a) => {
+                        const q = Math.max(1, a.quantity || 1);
+                        const lt = Math.round(a.price * q * 100) / 100;
+                        const label =
+                          q === 2
+                            ? `Double ${a.name} ×2`
+                            : q > 2
+                              ? `${a.name} ×${q}`
+                              : a.name;
+                        return (
+                          <span
+                            key={`${item.cartItemId}-${a.id}-${a.name}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-[10.5px] font-bold text-emerald-800"
+                          >
+                            <span>+ {label}</span>
+                            <span className="text-emerald-600 tabular-nums">₹{lt}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Qty & Remove Controls */}
+                  <div className="flex items-center justify-end gap-1.5">
+                    <div className="inline-flex items-center gap-1 bg-[#f6f1e8] rounded-full p-0.5">
                       <button
                         type="button"
                         disabled={disabled}
                         aria-label={`Decrease ${item.name} quantity`}
                         onClick={() => onUpdateQty(item.cartItemId, item.quantity - 1)}
-                        className="w-6 h-6 rounded-lg bg-white border border-slate-200 hover:border-rose-300 text-slate-700 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        className="w-6 h-6 rounded-full hover:bg-white text-warm-800 flex items-center justify-center cursor-pointer disabled:opacity-50"
                       >
                         <Minus className="w-3 h-3" />
                       </button>
-                      <span className="w-5 text-center text-[11.5px] font-extrabold tabular-nums text-slate-900">
+                      <span className="w-5 text-center text-xs font-extrabold tabular-nums text-warm-900">
                         {item.quantity}
                       </span>
                       <button
@@ -153,20 +175,20 @@ export default function VoiceCartOverlay({
                         disabled={disabled}
                         aria-label={`Increase ${item.name} quantity`}
                         onClick={() => onUpdateQty(item.cartItemId, item.quantity + 1)}
-                        className="w-6 h-6 rounded-lg bg-rose-500 hover:bg-rose-600 text-white flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        className="w-6 h-6 rounded-full bg-warm-900 hover:bg-black text-white flex items-center justify-center cursor-pointer disabled:opacity-50"
                       >
                         <Plus className="w-3 h-3" />
                       </button>
-                      <button
-                        type="button"
-                        disabled={disabled}
-                        aria-label={`Remove ${item.name}`}
-                        onClick={() => onRemoveItem(item.cartItemId)}
-                        className="ml-1 w-6 h-6 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-600 text-slate-400 flex items-center justify-center cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
                     </div>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label={`Remove ${item.name}`}
+                      onClick={() => onRemoveItem(item.cartItemId)}
+                      className="w-7 h-7 rounded-full hover:bg-red-50 text-warm-400 hover:text-primary flex items-center justify-center cursor-pointer disabled:opacity-50 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               );
@@ -174,10 +196,10 @@ export default function VoiceCartOverlay({
           </div>
 
           {/* Footer */}
-          <div className="px-5 py-3.5 border-t border-slate-200/70 bg-slate-50/75 space-y-3">
+          <div className="px-5 py-4 border-t border-[#f1ebe0] bg-[#fcfaf7] space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-600">Subtotal (excl. GST)</span>
-              <span className="text-lg font-black text-slate-900 tabular-nums">
+              <span className="text-xs font-semibold text-warm-600">Subtotal (excl. GST)</span>
+              <span className="text-lg font-extrabold text-warm-900 tabular-nums">
                 ₹{subtotal}
               </span>
             </div>
@@ -187,7 +209,7 @@ export default function VoiceCartOverlay({
                   type="button"
                   disabled={disabled}
                   onClick={onClearCart}
-                  className="px-3.5 py-2.5 rounded-xl bg-white/90 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 text-slate-600 hover:text-rose-600 text-xs font-bold cursor-pointer transition-colors disabled:opacity-50"
+                  className="h-11 px-4 rounded-2xl bg-[#f6f1e8] hover:bg-red-50 text-warm-700 hover:text-primary text-xs font-bold cursor-pointer transition-colors disabled:opacity-50"
                 >
                   Clear Cart
                 </button>
@@ -197,10 +219,10 @@ export default function VoiceCartOverlay({
                   type="button"
                   disabled={disabled}
                   onClick={onProceedToCheckout}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 text-white text-xs font-extrabold shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+                  className="flex-1 h-11 px-4 rounded-2xl bg-primary hover:bg-[#c8142f] text-white text-[13px] font-bold shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
                 >
                   <span>Proceed to Checkout</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               )}
             </div>

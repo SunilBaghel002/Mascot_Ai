@@ -46,21 +46,13 @@ const ORDER_TYPE_OPTIONS: Array<{
   sub: string;
   icon: typeof Utensils;
 }> = [
-  { value: "DINE_IN", label: "Dine-In", sub: "Eat at cafe", icon: Utensils },
+  { value: "DINE_IN", label: "Dine-In", sub: "At cafe", icon: Utensils },
   { value: "PICKUP", label: "Self Pickup", sub: "Takeaway", icon: Store },
-  { value: "DELIVERY", label: "Delivery", sub: "Home doorstep", icon: Truck },
+  { value: "DELIVERY", label: "Delivery", sub: "Doorstep", icon: Truck },
 ];
 
 /**
- * Interactive Frosted Glassmorphism Customer Details & Checkout Modal (z-[65]):
- * - Covers ALL 3 checkout steps smoothly in one card with zero backdrop flicker:
- *     1. Order Type (Dine-In | Self Pickup | Delivery)
- *     2. Customer Details (Name, 10-digit Phone, Delivery Address + GPS)
- *     3. Payment Method (branching accurately per Order Type!)
- * - Bi-directional voice <-> typing sync:
- *     • Spoken values populate fields with a crisp 600ms emerald highlight pulse.
- *     • Never clobbers an input while the user is actively typing inside it!
- *     • Notifies `onFieldFocusChange` so mechanical keyboard clacks pause idle VAD.
+ * Clean, airy white editorial Checkout Details Sheet (used in drawer mode on store pages).
  */
 export default function VoiceCheckoutDetailsOverlay({
   step,
@@ -85,17 +77,27 @@ export default function VoiceCheckoutDetailsOverlay({
   onClose,
 }: VoiceCheckoutDetailsOverlayProps) {
   const focusedFieldRef = useRef<"name" | "phone" | "address" | null>(null);
-  const prevValuesRef = useRef({ orderType, name, phone, deliveryAddress, paymentMethod, hasGpsCoordinates });
+  const prevValuesRef = useRef({
+    orderType,
+    name,
+    phone,
+    deliveryAddress,
+    paymentMethod,
+    hasGpsCoordinates,
+  });
   const [flashFields, setFlashFields] = useState<Set<string>>(new Set());
   const [inlineError, setInlineError] = useState<string | null>(null);
 
-  // Brief 600ms emerald pulse whenever voice or tap updates a field
   useEffect(() => {
     const prev = prevValuesRef.current;
     const changed: string[] = [];
     if (prev.orderType !== orderType && orderTypeConfirmed) changed.push("orderType");
-    if (prev.name !== name && name.trim() && focusedFieldRef.current !== "name") changed.push("name");
-    if (prev.phone !== phone && phone.trim() && focusedFieldRef.current !== "phone") changed.push("phone");
+    if (prev.name !== name && name.trim() && focusedFieldRef.current !== "name") {
+      changed.push("name");
+    }
+    if (prev.phone !== phone && phone.trim() && focusedFieldRef.current !== "phone") {
+      changed.push("phone");
+    }
     if (
       prev.deliveryAddress !== deliveryAddress &&
       deliveryAddress.trim() &&
@@ -105,7 +107,14 @@ export default function VoiceCheckoutDetailsOverlay({
     }
     if (prev.hasGpsCoordinates !== hasGpsCoordinates && hasGpsCoordinates) changed.push("gps");
     if (prev.paymentMethod !== paymentMethod && paymentMethod) changed.push("payment");
-    prevValuesRef.current = { orderType, name, phone, deliveryAddress, paymentMethod, hasGpsCoordinates };
+    prevValuesRef.current = {
+      orderType,
+      name,
+      phone,
+      deliveryAddress,
+      paymentMethod,
+      hasGpsCoordinates,
+    };
 
     if (changed.length === 0) return;
     setFlashFields(new Set(changed));
@@ -113,7 +122,6 @@ export default function VoiceCheckoutDetailsOverlay({
     return () => window.clearTimeout(timer);
   }, [deliveryAddress, hasGpsCoordinates, name, orderType, orderTypeConfirmed, paymentMethod, phone]);
 
-  // Clear typing guard on unmount
   useEffect(() => {
     return () => {
       if (focusedFieldRef.current !== null) {
@@ -166,7 +174,6 @@ export default function VoiceCheckoutDetailsOverlay({
     onContinue();
   };
 
-  const stepIndex = step === "order_type" ? 1 : step === "customer_info" ? 2 : 3;
   const flashRing = (key: string) =>
     flashFields.has(key) ? "ring-2 ring-emerald-400 border-emerald-400 bg-emerald-50/40" : "";
 
@@ -177,58 +184,35 @@ export default function VoiceCheckoutDetailsOverlay({
       data-checkout-step={step}
       data-checkout-revision={revision}
       data-testid="voice-checkout-details-overlay"
-      className="pointer-events-auto w-full rounded-[28px] bg-white/92 backdrop-blur-xl border border-white/75 shadow-[0_24px_64px_rgba(15,23,42,0.28)] overflow-hidden transition-all duration-200"
+      className="pointer-events-auto w-full rounded-3xl bg-white border border-[#e9e0d2] shadow-[0_22px_56px_-14px_rgba(28,25,23,0.22)] overflow-hidden transition-all duration-200"
     >
-      {/* Header + 3-Step Progress Indicator */}
-      <div className="px-5 py-3.5 border-b border-slate-200/70 bg-gradient-to-r from-white/80 via-rose-50/45 to-white/80 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-extrabold text-slate-900 leading-tight">
+      {/* Airy Header */}
+      <div className="px-5 py-4 border-b border-[#f1ebe0] flex items-center justify-between gap-2">
+        <div>
+          <h3 className="text-[17px] font-extrabold text-warm-900 leading-tight">
             Checkout Details
           </h3>
-          <button
-            type="button"
-            onClick={() => {
-              handleBlur();
-              onClose();
-            }}
-            aria-label="Close checkout details"
-            className="w-8 h-8 rounded-full bg-slate-100/90 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <p className="text-[12px] font-medium text-warm-500 mt-0.5">
+            Speak or type your details below
+          </p>
         </div>
-
-        <div className="grid grid-cols-2 gap-1.5 text-[10.5px] font-bold">
-          {[
-            { idx: 1, label: "1. Order Type" },
-            { idx: 2, label: "2. Your Details" },
-          ].map((s) => {
-            const active = stepIndex === s.idx || (s.idx === 2 && stepIndex === 3);
-            const done = stepIndex > s.idx && !(s.idx === 2 && stepIndex === 3);
-            return (
-              <div
-                key={s.idx}
-                className={`px-2 py-1 rounded-full text-center transition-colors ${
-                  active
-                    ? "bg-rose-600 text-white shadow-sm"
-                    : done
-                      ? "bg-emerald-100 text-emerald-700"
-                      : "bg-slate-100 text-slate-500"
-                }`}
-              >
-                {done ? "✓ " : ""}
-                {s.label}
-              </div>
-            );
-          })}
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            handleBlur();
+            onClose();
+          }}
+          aria-label="Close checkout details"
+          className="w-8 h-8 rounded-full bg-[#f6f1e8] hover:bg-[#ebe3d5] text-warm-700 flex items-center justify-center cursor-pointer transition-colors"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
 
       {/* Body */}
-      <div className="max-h-[52vh] overflow-y-auto p-4 space-y-4">
-        {/* Section 1: Order Type Selector */}
+      <div className="max-h-[52vh] overflow-y-auto px-5 py-4 space-y-4">
         <div className="space-y-2">
-          <p className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-warm-500">
             Order Type
           </p>
           <div className="grid grid-cols-3 gap-2">
@@ -244,21 +228,15 @@ export default function VoiceCheckoutDetailsOverlay({
                     setInlineError(null);
                     onSelectOrderType(opt.value);
                   }}
-                  className={`rounded-2xl border p-2.5 flex flex-col items-center gap-1 transition-all cursor-pointer disabled:opacity-50 ${
+                  className={`rounded-2xl py-2.5 px-2 flex flex-col items-center gap-1 transition-all cursor-pointer disabled:opacity-50 ${
                     selected
-                      ? `bg-rose-600 text-white border-rose-600 shadow-sm ${flashRing("orderType")}`
-                      : step === "order_type"
-                        ? "bg-white/90 text-slate-800 border-rose-200 hover:border-rose-400 hover:bg-rose-50/40"
-                        : "bg-white/75 text-slate-700 border-slate-200 hover:border-rose-300"
+                      ? `bg-warm-900 text-white shadow-sm ${flashRing("orderType")}`
+                      : "bg-[#f6f1e8] text-warm-800 hover:bg-[#ebe3d5]"
                   }`}
                 >
                   <Icon className="w-4 h-4" />
-                  <span className="text-[11.5px] font-extrabold leading-tight">{opt.label}</span>
-                  <span
-                    className={`text-[9.5px] font-medium ${
-                      selected ? "text-rose-100" : "text-slate-400"
-                    }`}
-                  >
+                  <span className="text-[11.5px] font-bold leading-tight">{opt.label}</span>
+                  <span className={`text-[10px] ${selected ? "text-warm-300" : "text-warm-500"}`}>
                     {opt.sub}
                   </span>
                 </button>
@@ -267,24 +245,15 @@ export default function VoiceCheckoutDetailsOverlay({
           </div>
         </div>
 
-        {/* Section 2: Customer Details Form */}
         {orderTypeConfirmed && (
-          <div className="space-y-3 pt-1 border-t border-slate-200/70">
-            <p className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500">
-              Your Details (बोलें या टाइप करें)
-            </p>
-
-            {/* Full Name */}
+          <div className="space-y-3 pt-3 border-t border-[#f1ebe0]">
             <div className="space-y-1">
               <div className="flex items-center justify-between">
-                <label
-                  htmlFor="voice-checkout-name"
-                  className="text-[11px] font-bold text-slate-700"
-                >
+                <label htmlFor="voice-checkout-name" className="text-xs font-bold text-warm-800">
                   Full Name *
                 </label>
                 {nameComplete && (
-                  <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-600">
+                  <span className="inline-flex items-center gap-0.5 text-[10.5px] font-bold text-emerald-700">
                     <Check className="w-3 h-3" /> Filled
                   </span>
                 )}
@@ -300,32 +269,26 @@ export default function VoiceCheckoutDetailsOverlay({
                   onNameChange(e.target.value);
                 }}
                 placeholder="e.g. Rahul"
-                className={`w-full px-3.5 py-2.5 rounded-xl bg-white/90 border border-slate-200 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-400 transition-all ${flashRing(
-                  "name"
-                )}`}
+                className={`w-full px-3.5 py-2.5 rounded-xl bg-[#faf6ef] border border-[#e7decf] text-sm font-semibold text-warm-900 placeholder:text-warm-400 focus:outline-none focus:ring-2 focus:ring-warm-900/15 focus:bg-white transition-all ${flashRing("name")}`}
               />
             </div>
 
-            {/* 10-Digit Mobile Phone */}
             <div className="space-y-1">
               <div className="flex items-center justify-between">
-                <label
-                  htmlFor="voice-checkout-phone"
-                  className="text-[11px] font-bold text-slate-700"
-                >
+                <label htmlFor="voice-checkout-phone" className="text-xs font-bold text-warm-800">
                   Mobile Number{" "}
-                  <span className="text-slate-400 font-semibold">
-                    {isPhoneRequired ? "(Required, 10 digits)" : "(Optional for Dine-In)"}
+                  <span className="text-warm-500 font-medium">
+                    {isPhoneRequired ? "(10 digits)" : "(Optional)"}
                   </span>
                 </label>
                 {phoneComplete && (
-                  <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-600">
+                  <span className="inline-flex items-center gap-0.5 text-[10.5px] font-bold text-emerald-700">
                     <Check className="w-3 h-3" /> Valid
                   </span>
                 )}
               </div>
               <div className="flex">
-                <span className="inline-flex items-center px-3 rounded-l-xl bg-slate-100 border border-r-0 border-slate-200 text-xs font-extrabold text-slate-600">
+                <span className="inline-flex items-center px-3 rounded-l-xl bg-[#f1ebe0] border border-r-0 border-[#e7decf] text-xs font-bold text-warm-700">
                   +91
                 </span>
                 <input
@@ -344,36 +307,23 @@ export default function VoiceCheckoutDetailsOverlay({
                     onPhoneChange(cleaned.slice(0, 10));
                   }}
                   placeholder="9876543210"
-                  className={`flex-1 px-3.5 py-2.5 rounded-r-xl bg-white/90 border text-sm font-mono font-bold tracking-wider text-slate-900 focus:outline-none focus:ring-2 transition-all ${
+                  className={`flex-1 px-3.5 py-2.5 rounded-r-xl bg-[#faf6ef] border text-sm font-mono font-bold tracking-wider text-warm-900 placeholder:text-warm-400 focus:outline-none focus:ring-2 focus:bg-white transition-all ${
                     !isPhoneValid
-                      ? "border-rose-500 ring-1 ring-rose-300 focus:ring-rose-400"
-                      : "border-slate-200 focus:ring-rose-500/30 focus:border-rose-400"
+                      ? "border-primary ring-1 ring-primary/25"
+                      : "border-[#e7decf] focus:ring-warm-900/15"
                   } ${flashRing("phone")}`}
                 />
               </div>
-              {!isPhoneValid && (
-                <p className="text-[11px] font-bold text-rose-600">
-                  सही 10 अंकों का भारतीय नंबर डालें (6, 7, 8 या 9 से शुरू)।
-                </p>
-              )}
             </div>
 
-            {/* Delivery Address & GPS (ONLY when DELIVERY) */}
             {orderType === "DELIVERY" && (
-              <div className="space-y-2 pt-1">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="voice-checkout-address"
-                    className="text-[11px] font-bold text-slate-700"
-                  >
+                  <label htmlFor="voice-checkout-address" className="text-xs font-bold text-warm-800">
                     Delivery Address *
                   </label>
                   {hasGpsCoordinates ? (
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-extrabold ${flashRing(
-                        "gps"
-                      )}`}
-                    >
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-bold ${flashRing("gps")}`}>
                       <CheckCircle2 className="w-3 h-3" />
                       GPS Location Captured
                     </span>
@@ -382,9 +332,9 @@ export default function VoiceCheckoutDetailsOverlay({
                       type="button"
                       disabled={isDetectingGps || disabled}
                       onClick={onDetectLocation}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[10.5px] font-extrabold cursor-pointer transition-colors disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#f6f1e8] hover:bg-[#ebe3d5] text-warm-800 text-[10.5px] font-bold cursor-pointer disabled:opacity-50"
                     >
-                      <MapPin className="w-3 h-3" />
+                      <MapPin className="w-3 h-3 text-primary" />
                       {isDetectingGps ? "Detecting..." : "Detect My Location"}
                     </button>
                   )}
@@ -400,66 +350,58 @@ export default function VoiceCheckoutDetailsOverlay({
                     onAddressChange(e.target.value);
                   }}
                   placeholder="House no., street, landmark..."
-                  className={`w-full px-3.5 py-2 rounded-xl bg-white/90 border border-slate-200 text-xs font-semibold text-slate-900 resize-none focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-400 transition-all ${flashRing(
-                    "address"
-                  )}`}
+                  className={`w-full px-3.5 py-2 rounded-xl bg-[#faf6ef] border border-[#e7decf] text-xs font-medium text-warm-900 placeholder:text-warm-400 resize-none focus:outline-none focus:ring-2 focus:ring-warm-900/15 focus:bg-white transition-all ${flashRing("address")}`}
                 />
               </div>
             )}
-          </div>
-        )}
 
-        {/* Section 3: Clear Payment Info (No forced Cash vs UPI question!) */}
-        {orderTypeConfirmed && (
-          <div className="space-y-2 pt-1 border-t border-slate-200/70">
-            <p className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500">
-              Payment Info
-            </p>
-
-            {orderType === "DINE_IN" ? (
-              <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200 px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold text-emerald-800">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>पेमेंट काउंटर पर कर दीजिएगा (Cash / UPI)</span>
-              </div>
-            ) : orderType === "PICKUP" ? (
-              <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200 px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold text-emerald-800">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा</span>
-              </div>
-            ) : (
-              <div className="rounded-2xl bg-amber-50/90 border border-amber-200 px-3.5 py-2.5 flex items-start gap-2 text-xs font-bold text-amber-900">
-                <Banknote className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <span>अभी ऑनलाइन पेमेंट चालू नहीं है — आप डिलीवरी पर पेमेंट कर दीजिएगा।</span>
-              </div>
-            )}
+            <div className="pt-2 border-t border-[#f1ebe0]">
+              {orderType === "DINE_IN" ? (
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 bg-emerald-50 rounded-xl px-3 py-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>पेमेंट काउंटर पर कर दीजिएगा (Cash / UPI)</span>
+                </div>
+              ) : orderType === "PICKUP" ? (
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 bg-emerald-50 rounded-xl px-3 py-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>पिकअप के टाइम पेमेंट काउंटर पर कर दीजिएगा</span>
+                </div>
+              ) : (
+                <div className="flex items-start gap-2 text-xs font-semibold text-amber-900 bg-amber-50 rounded-xl px-3 py-2">
+                  <Banknote className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>अभी ऑनलाइन पेमेंट चालू नहीं है — आप डिलीवरी पर पेमेंट कर दीजिएगा।</span>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
         {inlineError && (
-          <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[11.5px] font-bold text-rose-700">
+          <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs font-bold text-primary">
             {inlineError}
           </div>
         )}
       </div>
 
       {/* Footer */}
-      <div className="px-5 py-3.5 border-t border-slate-200/70 bg-slate-50/75">
+      <div className="px-5 py-4 border-t border-[#f1ebe0] bg-[#fcfaf7]">
         <button
           type="button"
           disabled={disabled}
           onClick={handleContinueClick}
-          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 text-white text-xs font-extrabold shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+          className="w-full h-11 rounded-2xl bg-primary hover:bg-[#c8142f] text-white text-[13px] font-bold shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
         >
           <span>
             {orderTypeConfirmed &&
             nameComplete &&
             (orderType === "DINE_IN" ||
               (phoneComplete &&
-                (orderType === "PICKUP" || (hasGpsCoordinates && Boolean(deliveryAddress.trim())))))
+                (orderType === "PICKUP" ||
+                  (hasGpsCoordinates && Boolean(deliveryAddress.trim())))))
               ? "Review Order Summary"
               : "Continue"}
           </span>
-          <ArrowRight className="w-3.5 h-3.5" />
+          <ArrowRight className="w-4 h-4" />
         </button>
       </div>
     </div>

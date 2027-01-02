@@ -432,16 +432,19 @@ function main() {
 
   // Verify z-index layering:
   // - Original manual ItemCustomizationModal restored (z-[100]/z-[101] backdrop-blur-sm centered)
-  // - Voice-only Glassmorphism VoiceCustomizationOverlay (z-[60] blur, z-[65] cards < z-[70] unblurred 3D mascot)
-  const overlaySrc = fs.readFileSync(path.resolve("components/mascot/Mascot3DWidget.tsx"), "utf8");
+  // - Bunny MascotOverlay (z-[90] unblurred) sits cleanly above MascotVoiceModals (z-[80] blur, z-[85] cards)
+  // - VoiceCustomizationOverlay retains default z-[60]/z-[65] for standalone usage
+  const overlaySrc = fs.readFileSync(path.resolve("components/mascot/MascotOverlay.tsx"), "utf8");
+  const modalsSrc = fs.readFileSync(path.resolve("components/mascot/MascotVoiceModals.tsx"), "utf8");
   const glassSrc = fs.readFileSync(path.resolve("components/mascot/VoiceCustomizationOverlay.tsx"), "utf8");
   const modalSrc = fs.readFileSync(path.resolve("components/menu/ItemCustomizationModal.tsx"), "utf8");
   const histSrc = fs.readFileSync(path.resolve("components/mascot/MascotChatHistory.tsx"), "utf8");
-  assert.ok(overlaySrc.includes("z-[70]"), "Mascot3DWidget must be z-[70] unblurred above customization blur/cards");
+  assert.ok(overlaySrc.includes("z-[90]"), "MascotOverlay must be z-[90] unblurred above voice modal blur/cards");
+  assert.ok(modalsSrc.includes("z-[80]") && modalsSrc.includes("z-[85]"), "MascotVoiceModals must layer z-[80] blur beneath z-[85] cards");
   assert.ok(glassSrc.includes("z-[60]") && glassSrc.includes("z-[65]"), "Glass overlay must layer z-[60] blur beneath z-[65] cards");
   assert.ok(modalSrc.includes("z-[100]") && modalSrc.includes("z-[101]") && modalSrc.includes("backdrop-blur-sm") && !modalSrc.includes("md:right-[412px]"));
   assert.ok(histSrc.includes("z-[45]"));
-  console.log("  ✅ BUG-005 PASS — 3-card queue, Large pre-fill, tick advance, original manual modal & z-[60]/z-[65]/z-[70] glass 3D layering");
+  console.log("  ✅ BUG-005 PASS — 3-card queue, Large pre-fill, tick advance, original manual modal & z-[80]/z-[85]/z-[90] Bunny glass layering");
 
   // ── BUG-006: Add-On Quantity, Single-Source Pricing & Incompatibility (High) ──
   const fc = menuFixture.items[1]!;

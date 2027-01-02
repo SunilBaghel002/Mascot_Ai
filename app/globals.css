@@ -1,4 +1,8 @@
 @import "tailwindcss";
+@source not "../rive-bunny-mascot";
+@source not "../rive-pizzo-bot";
+@source not "../public";
+@source not "../PRD";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
@@ -316,4 +320,202 @@
 .range-slider-input::-moz-range-thumb:hover {
   transform: scale(1.15);
   background: #cc1530;
+}
+
+/* ═══ Hello Pizza Bunny GPU Rig (compositor-only transform & opacity) ═══ */
+@keyframes bunny-idle-breathe {
+  0%, 100% { transform: scale(1, 1); }
+  50% { transform: scale(0.996, 1.012); }
+}
+@keyframes bunny-head-float {
+  0% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  33% { transform: translate3d(0, -0.32%, 0) rotate(-1.38deg); }
+  50% { transform: translate3d(0, -0.49%, 0) rotate(0deg); }
+  70% { transform: translate3d(0, -0.25%, 0) rotate(1.49deg); }
+  100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+}
+@keyframes bunny-left-ear {
+  0%, 40%, 68%, 100% { transform: rotate(0deg); }
+  47.6% { transform: rotate(-1.6deg); }
+  52.4% { transform: rotate(2.75deg); }
+  56.3% { transform: rotate(-1.26deg); }
+  60.3% { transform: rotate(2.06deg); }
+}
+@keyframes bunny-right-ear {
+  0%, 100% { transform: rotate(0deg); }
+  38% { transform: rotate(1.95deg); }
+  76% { transform: rotate(-1.49deg); }
+}
+@keyframes bunny-ponytail {
+  0%, 100% { transform: rotate(0deg); }
+  41% { transform: rotate(2.4deg); }
+  78% { transform: rotate(-1.83deg); }
+}
+@keyframes bunny-present-arm {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-2.18deg); }
+}
+@keyframes bunny-blink {
+  0%, 92.6%, 97.2%, 100% { opacity: 0; }
+  94.3%, 95.5% { opacity: 1; }
+}
+@keyframes bunny-tap-perk {
+  0% { transform: scale(1, 1) translate3d(0, 0, 0); }
+  22% { transform: scale(1.015, 0.98) translate3d(0, 0.4%, 0); }
+  50% { transform: scale(0.99, 1.024) translate3d(0, -1.2%, 0); }
+  100% { transform: scale(1, 1) translate3d(0, 0, 0); }
+}
+@keyframes bunny-wink-sway {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.69deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.49%, 0) rotate(0.92deg) scale(0.996, 1.012); }
+}
+/* Direction-aware motion parity across Left (facing right), Center (front), and Right (facing left) */
+@keyframes bunny-listen-lean {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0.4deg) scale(1, 1); }
+  50% { transform: translate3d(0.35%, -0.45%, 0) rotate(1.4deg) scale(1.01, 1.016); }
+}
+@keyframes bunny-listen-lean-front {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0.2deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.55%, 0) rotate(1.0deg) scale(1.022, 1.022); }
+}
+@keyframes bunny-listen-lean-left {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.4deg) scale(1, 1); }
+  50% { transform: translate3d(-0.35%, -0.45%, 0) rotate(-1.4deg) scale(1.01, 1.016); }
+}
+@keyframes bunny-idle-front {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.35deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.45%, 0) rotate(0.35deg) scale(0.997, 1.014); }
+}
+@keyframes bunny-idle-left {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0.45deg) scale(1, 1); }
+  50% { transform: translate3d(-0.25%, -0.45%, 0) rotate(-0.55deg) scale(0.997, 1.014); }
+}
+@keyframes bunny-think-sway {
+  0%, 100% { transform: rotate(-0.6deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.35%, 0) rotate(0.95deg) scale(0.997, 1.012); }
+}
+@keyframes bunny-think-sway-front {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.85deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.45%, 0) rotate(0.85deg) scale(1.008, 1.018); }
+}
+@keyframes bunny-think-sway-left {
+  0%, 100% { transform: rotate(0.6deg) scale(1, 1); }
+  50% { transform: translate3d(0, -0.35%, 0) rotate(-0.95deg) scale(0.997, 1.012); }
+}
+@keyframes bunny-speak-cadence {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.69deg) scale(1, 1); }
+  25% { transform: translate3d(0.25%, -0.62%, 0) rotate(0.3deg) scale(0.995, 1.016); }
+  50% { transform: translate3d(0, 0, 0) rotate(1.15deg) scale(1.006, 0.996); }
+  75% { transform: translate3d(0.2%, -0.52%, 0) rotate(0.15deg) scale(0.998, 1.01); }
+}
+@keyframes bunny-speak-cadence-front {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.85deg) scale(1, 1); }
+  25% { transform: translate3d(0, -0.65%, 0) rotate(0deg) scale(1.016, 1.022); }
+  50% { transform: translate3d(0, 0, 0) rotate(0.85deg) scale(1.006, 0.998); }
+  75% { transform: translate3d(0, -0.58%, 0) rotate(0deg) scale(1.014, 1.018); }
+}
+@keyframes bunny-speak-cadence-left {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0.69deg) scale(1, 1); }
+  25% { transform: translate3d(-0.25%, -0.62%, 0) rotate(-0.3deg) scale(0.995, 1.016); }
+  50% { transform: translate3d(0, 0, 0) rotate(-1.15deg) scale(1.006, 0.996); }
+  75% { transform: translate3d(-0.2%, -0.52%, 0) rotate(-0.15deg) scale(0.998, 1.01); }
+}
+@keyframes bunny-happy-bounce {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.92deg) scale(1, 1); }
+  19% { transform: translate3d(0, -0.78%, 0) rotate(-0.2deg) scale(0.992, 1.012); }
+  50% { transform: translate3d(0, 0, 0) rotate(1.03deg) scale(1.006, 0.992); }
+  72% { transform: translate3d(0, -0.68%, 0) rotate(0.1deg) scale(0.995, 1.008); }
+}
+@keyframes bunny-excited-hop {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-0.86deg) scale(1, 1); }
+  14% { transform: translate3d(0, -1.56%, 0) rotate(0deg) scale(0.985, 1.028); }
+  30% { transform: translate3d(0, 0, 0) rotate(0.98deg) scale(1.005, 0.998); }
+  50% { transform: translate3d(0, -1.17%, 0) rotate(-0.86deg) scale(0.992, 1.016); }
+  74% { transform: translate3d(0, 0, 0) rotate(0.75deg) scale(1, 1); }
+}
+@keyframes bunny-surprised-pop {
+  0% { transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1); }
+  6% { transform: translate3d(0, -1.56%, 0) rotate(-1.43deg) scale(0.988, 1.02); }
+  16% { transform: translate3d(0, 0, 0) rotate(0.46deg) scale(1.008, 0.992); }
+  57% { transform: translate3d(0, -0.39%, 0) rotate(0.15deg) scale(1, 1.004); }
+  100% { transform: translate3d(0, 0, 0) rotate(0deg) scale(1, 1); }
+}
+@keyframes bunny-offline-sway {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-1.15deg) scale(1, 1); }
+  50% { transform: translate3d(0, 0.29%, 0) rotate(0.46deg) scale(0.996, 1.011); }
+}
+@keyframes bunny-dot-bob {
+  0%, 22%, 51%, 73%, 100% { transform: translate3d(0, 0, 0); }
+  11%, 62% { transform: translate3d(0, -6px, 0); }
+}
+@keyframes bunny-sparkle-float {
+  0%, 100% { transform: translate3d(0, 2px, 0); }
+  50% { transform: translate3d(0, -10px, 0); }
+}
+@keyframes bunny-sparkle-twinkle {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(0.9); }
+  20% { transform: translate3d(0, -4px, 0) scale(1.1); }
+  50% { transform: translate3d(0, -10px, 0) scale(0.94); }
+  76% { transform: translate3d(0, -4px, 0) scale(1.08); }
+}
+@keyframes bunny-surprise-rays {
+  0% { transform: scale(0.5); opacity: 0.7; }
+  8% { transform: scale(1.14); opacity: 1; }
+  18%, 100% { transform: scale(0.98); opacity: 1; }
+  55% { transform: scale(1.07); opacity: 1; }
+}
+@keyframes bunny-mic-pulse {
+  0%, 100% { transform: scale(0.96); opacity: 0.85; }
+  50% { transform: scale(1.06); opacity: 0.45; }
+}
+@keyframes bunny-turn-hop {
+  0%   { transform: translate3d(0, 0, 0) scale(1.03, 0.96); }
+  22%  { transform: translate3d(0, -3.4%, 0) scale(0.975, 1.028); }
+  52%  { transform: translate3d(0, -4.0%, 0) scale(0.99, 1.018); }
+  82%  { transform: translate3d(0, 0.5%, 0) scale(1.022, 0.978); }
+  100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+}
+
+.bunny-rig-paused,
+.bunny-rig-paused * {
+  animation-play-state: paused !important;
+}
+
+.bunny-anim-idle-breathe { animation: bunny-idle-breathe 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-head-float { animation: bunny-head-float 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-left-ear { animation: bunny-left-ear 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-right-ear { animation: bunny-right-ear 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-ponytail { animation: bunny-ponytail 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-present-arm { animation: bunny-present-arm 4.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-blink { animation: bunny-blink 4.1s linear infinite; }
+.bunny-anim-tap-perk { animation: bunny-tap-perk 0.9s cubic-bezier(0.22, 1, 0.36, 1) 1; }
+.bunny-anim-wink { animation: bunny-wink-sway 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-listen { animation: bunny-listen-lean 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-listen-front { animation: bunny-listen-lean-front 2.8s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-listen-left { animation: bunny-listen-lean-left 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-idle-front { animation: bunny-idle-front 4.0s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-idle-left { animation: bunny-idle-left 4.0s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-think { animation: bunny-think-sway 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-think-front { animation: bunny-think-sway-front 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-think-left { animation: bunny-think-sway-left 3s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-speak { animation: bunny-speak-cadence 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-speak-front { animation: bunny-speak-cadence-front 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-speak-left { animation: bunny-speak-cadence-left 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-happy { animation: bunny-happy-bounce 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-excited { animation: bunny-excited-hop 2.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-surprised { animation: bunny-surprised-pop 2.8s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-offline { animation: bunny-offline-sway 3.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-dot { animation: bunny-dot-bob 3s cubic-bezier(0.42, 0, 0.58, 1) infinite; }
+.bunny-anim-sparkle-float { animation: bunny-sparkle-float 2.4s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-sparkle-twinkle { animation: bunny-sparkle-twinkle 2.2s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-surprise-rays { animation: bunny-surprise-rays 2.8s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-mic-pulse { animation: bunny-mic-pulse 1.6s cubic-bezier(0.37, 0, 0.63, 1) infinite; }
+.bunny-anim-turn-hop { animation: bunny-turn-hop 0.28s cubic-bezier(0.22, 1, 0.36, 1) 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .bunny-rig-root,
+  .bunny-rig-root * {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
 }

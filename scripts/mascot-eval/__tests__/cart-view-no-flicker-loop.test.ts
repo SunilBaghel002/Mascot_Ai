@@ -96,10 +96,10 @@ function main() {
   assert.equal(exited.customerInfoCollected, true, "Cached customer info preserved for effortless return!");
   console.log("  ✅ 3. Automatic checkout exit clears inCheckout & preserves cached customer info");
 
-  // 4. Verify single-stage mutually exclusive UI manager & ErrorBoundary in Mascot3DWidget
-  const widgetSrc = fs.readFileSync(path.resolve("components/mascot/Mascot3DWidget.tsx"), "utf8");
+  // 4. Verify single-stage mutually exclusive UI manager & ErrorBoundary in MascotVoiceModals
+  const widgetSrc = fs.readFileSync(path.resolve("components/mascot/MascotVoiceModals.tsx"), "utf8");
   const cartOverlaySrc = fs.readFileSync(path.resolve("components/mascot/VoiceCartOverlay.tsx"), "utf8");
-  assert.ok(widgetSrc.includes("StageErrorBoundary"), "Mascot3DWidget must wrap glass stage in StageErrorBoundary");
+  assert.ok(widgetSrc.includes("StageErrorBoundary"), "MascotVoiceModals must wrap glass stage in StageErrorBoundary");
   assert.ok(widgetSrc.includes('activeStage.type === "cart_view"'), "Must use mutually exclusive MascotActiveStage");
   assert.ok(widgetSrc.includes("VoiceCartOverlay"), "Must mount dedicated read-only VoiceCartOverlay");
   assert.ok(widgetSrc.includes("cartViewOpen"), "onAllDoneDismiss must guard against closing newly opened cart_view");

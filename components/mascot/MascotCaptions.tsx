@@ -35,7 +35,7 @@ export default function MascotCaptions({
           exit={{ opacity: 0 }}
           className="flex justify-start"
         >
-          <p className="max-w-[94%] rounded-2xl rounded-tl-sm bg-primary/8 border border-primary/15 px-3.5 py-2 text-sm font-semibold text-warm-900 leading-snug">
+          <p className="max-w-[94%] rounded-2xl rounded-tl-sm bg-primary/8 border border-primary/15 px-3 py-2 text-xs font-semibold text-warm-900 leading-snug whitespace-pre-line">
             {mascotReply}
           </p>
         </motion.div>

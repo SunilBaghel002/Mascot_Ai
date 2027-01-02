@@ -22,6 +22,14 @@ export const MASCOT_CLOSE_ITEM_EVENT = "mascot:close-item-options";
 export interface MascotBridgeContext {
   pathname: string;
   navigate: (url: string) => void;
+  onFilterMenuInline?: (args: {
+    categorySlug?: string;
+    categoryName?: string;
+    searchQuery?: string;
+    isVeg?: boolean;
+    maxPrice?: number;
+  }) => boolean;
+  onOpenItemInline?: (args: { menuItemId: string; itemName: string }) => boolean;
 }
 
 export interface OrderSubmissionResult {
@@ -303,6 +311,9 @@ export async function executeMascotToolCalls(
   for (const tc of toolCalls) {
     switch (tc.name) {
       case "filterMenu": {
+        if (ctx.onFilterMenuInline?.(tc.args)) {
+          break;
+        }
         const params = new URLSearchParams();
         let slug = tc.args.categorySlug?.trim() || "";
         let catName = tc.args.categoryName?.trim() || "";
@@ -354,6 +365,9 @@ export async function executeMascotToolCalls(
           if (typeof window !== "undefined") {
             window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
           }
+          break;
+        }
+        if (ctx.onOpenItemInline?.(tc.args)) {
           break;
         }
         if (ctx.pathname === "/menu" && typeof window !== "undefined") {

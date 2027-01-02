@@ -26,6 +26,7 @@ import {
   normalizeVariantKey,
   resolveVariantAddOnPrice,
 } from "./pricing";
+import { buildPostAddSuggestionHindi } from "./postAddSuggestion";
 import type {
   MascotAddOnOperation,
   MascotChatRequest,
@@ -1038,10 +1039,16 @@ export function applyPart1PostProcessing(params: {
               const ack = pickWarmAcknowledgement(
                 queue.filter((q) => q.status === "completed").length + request.history.length
               );
+              const sug = buildPostAddSuggestionHindi(
+                updatedCard.itemName,
+                request.cartSnapshot.map((c) => c.name)
+              );
               const reply = nextStepHint
                 ? `${ack} जुड़ गया${addedAllTag}! ${nextStepHint}`
-                : `${ack} सब कार्ट में जुड़ गया${addedAllTag}! कुछ और या चेकआउट करें?`;
-              const nextChips: MascotQuickChip[] = buildQueueQuickChips(queue);
+                : `${ack} ${sug.replyHindi}`;
+              const nextChips: MascotQuickChip[] = nextStepHint
+                ? buildQueueQuickChips(queue)
+                : sug.quickChips;
               response = {
                 ...response,
                 replyTextHindi: reply,
@@ -1188,12 +1195,17 @@ export function applyPart1PostProcessing(params: {
         .map((t) => (t.name === "addToCart" ? t.args.itemName : ""))
         .filter(Boolean)
         .join(" और ");
-      const directReply = `डन! ${addedNames} कार्ट में जुड़ गया। कुछ और चाहिए या checkout करें?`;
+      const sug = buildPostAddSuggestionHindi(
+        addedNames,
+        request.cartSnapshot.map((c) => c.name)
+      );
+      const directReply = `डन! ${sug.replyHindi}`;
       response = {
         ...response,
         replyTextHindi: directReply,
         displayText: directReply,
         mood: "happy_cart",
+        quickChips: sug.quickChips,
       };
     }
   }

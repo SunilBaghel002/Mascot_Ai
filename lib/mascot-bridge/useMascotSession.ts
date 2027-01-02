@@ -113,9 +113,24 @@ function buildInitialGreetingHindi(savedName: string): string {
   return `नमस्ते! ${periodHindi} — आज Hello Pizza Cafe से क्या ऑर्डर करना चाहेंगे?`;
 }
 
-export function useMascotSession() {
+export interface UseMascotSessionOptions {
+  onFilterMenuInline?: (args: {
+    categorySlug?: string;
+    categoryName?: string;
+    searchQuery?: string;
+    isVeg?: boolean;
+    maxPrice?: number;
+  }) => boolean;
+  onOpenItemInline?: (args: { menuItemId: string; itemName: string }) => boolean;
+}
+
+export function useMascotSession(options?: UseMascotSessionOptions) {
   const pathname = usePathname();
   const router = useRouter();
+  const optionsRef = useRef(options);
+  useEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
 
 const SLEEP_VOICE_REGEX =
   /^\s*(?:bye+|byee+|goodbye|band\s+kar\s*do|band\s+karo|so\s+jao|sleep|shukriya\s+bye|thank\s+you\s+bye|अलविदा|बंद\s+कर\s*दो|बंद\s+करो|सो\s+जाओ|बाय+)\s*[.!।?]*$/i;
@@ -192,8 +207,12 @@ const AFFIRMATIVE_GPS_REGEX =
 
   const {
     mouthOpen,
+    viseme,
+    jawScale,
     unlockAudioContext,
     attachAudioBlob,
+    startAnalyserLipSync,
+    startTextLipSync,
     stopLipSync,
   } = useAudioLipSync();
 
@@ -410,23 +429,31 @@ const AFFIRMATIVE_GPS_REGEX =
             } catch {
               // ignore
             }
+            stopLipSync();
             resolve();
           };
           signal.addEventListener("abort", onAbort, { once: true });
+          utter.onstart = () => {
+            if (!signal.aborted) startTextLipSync(text);
+          };
           utter.onend = () => {
             signal.removeEventListener("abort", onAbort);
+            stopLipSync();
             resolve();
           };
           utter.onerror = () => {
             signal.removeEventListener("abort", onAbort);
+            stopLipSync();
             resolve();
           };
+          startTextLipSync(text);
           window.speechSynthesis.speak(utter);
         } catch {
+          stopLipSync();
           resolve();
         }
       }),
-    []
+    [startTextLipSync, stopLipSync]
   );
 
   const fetchTtsBlob = useCallback(async (text: string, signal: AbortSignal): Promise<Blob | null> => {
@@ -565,7 +592,12 @@ const AFFIRMATIVE_GPS_REGEX =
   }, [ensureTtsAudioContext]);
 
   const playBlobWithLipSync = useCallback(
-    async (blob: Blob, signal: AbortSignal, genId?: number): Promise<void> => {
+    async (
+      blob: Blob,
+      signal: AbortSignal,
+      genId?: number,
+      speechText?: string
+    ): Promise<void> => {
       if (
         signal.aborted ||
         useMascotStore.getState().isMuted ||
@@ -628,6 +660,7 @@ const AFFIRMATIVE_GPS_REGEX =
               if (naturalEnd) {
                 bargeInDetectorRef.current.markNaturalPlaybackEnd(Date.now());
               }
+              stopLipSync();
               resolvePlay();
             };
             const onAbort = () => {
@@ -649,6 +682,12 @@ const AFFIRMATIVE_GPS_REGEX =
             }, PLAYBACK_WATCHDOG_MS);
             signal.addEventListener("abort", onAbort, { once: true });
             source.start(0);
+            startAnalyserLipSync(
+              analyser,
+              decoded.duration * 1000,
+              speechText,
+              () => ttsSourceRef.current === source
+            );
           });
           return;
         } catch {
@@ -724,7 +763,7 @@ const AFFIRMATIVE_GPS_REGEX =
             audioUnlockedRef.current = true;
             if (!signal.aborted && !settled) {
               bargeInDetectorRef.current.armPlayback(Date.now());
-              void attachAudioBlob(el, blob);
+              void attachAudioBlob(el, blob, speechText);
             }
           })
           .catch((playErr) => {
@@ -735,7 +774,7 @@ const AFFIRMATIVE_GPS_REGEX =
           });
       });
     },
-    [attachAudioBlob, ensureTtsAudioContext, stopLipSync]
+    [attachAudioBlob, ensureTtsAudioContext, startAnalyserLipSync, stopLipSync]
   );
 
   const speakHindi = useCallback(
@@ -802,7 +841,7 @@ const AFFIRMATIVE_GPS_REGEX =
           !isRecordingUtteranceRef.current &&
           firstBlob
         ) {
-          await playBlobWithLipSync(firstBlob, abortCtrl.signal, genId);
+          await playBlobWithLipSync(firstBlob, abortCtrl.signal, genId, chunks[0]);
         }
         if (
           chunkPromises.length > 1 &&
@@ -817,7 +856,7 @@ const AFFIRMATIVE_GPS_REGEX =
             !isRecordingUtteranceRef.current &&
             secondBlob
           ) {
-            await playBlobWithLipSync(secondBlob, abortCtrl.signal, genId);
+            await playBlobWithLipSync(secondBlob, abortCtrl.signal, genId, chunks[1]);
           }
         }
       } catch {
@@ -995,9 +1034,8 @@ const AFFIRMATIVE_GPS_REGEX =
             history: mascot.history.slice(-12),
             cartSnapshot: cartItemsToMascotSnapshot(cartItems),
             ...(mascot.confirmationToken ? { confirmationToken: mascot.confirmationToken } : {}),
-            ...(mascot.customizationQueue.length > 0
-              ? { customizationQueue: mascot.customizationQueue }
-              : {}),
+            // Always send customizationQueue (even when []) so server part1SessionMemory never revives dismissed cards!
+            customizationQueue: mascot.customizationQueue,
             ...(mascot.categoryPickers.length > 0
               ? { categoryPickers: mascot.categoryPickers }
               : {}),
@@ -1113,11 +1151,25 @@ const AFFIRMATIVE_GPS_REGEX =
       mascot.appendHistory(clean, displayText);
       if (data.quickChips?.length) mascot.setQuickChips(data.quickChips);
       if (data.confirmationToken) mascot.setConfirmationToken(data.confirmationToken);
+      const preQueueSnapshot = mascot.customizationQueue;
+      const preQueueIds = new Set(preQueueSnapshot.map((q) => q.queueItemId));
+      const toolCalls = data.toolCalls ?? [];
+      const hasOpenCartCall = toolCalls.some((t) => t.name === "openCart");
+      const hasCloseCartCall = toolCalls.some((t) => t.name === "closeCart");
+      const hasClearCartCall = toolCalls.some((t) => t.name === "clearCart");
+      const hasFilterMenuCall = toolCalls.some((t) => t.name === "filterMenu");
+      const hasAddToCartCall = toolCalls.some((t) => t.name === "addToCart");
+      const hasModifyAddOnsCall = toolCalls.some((t) => t.name === "modifyCartItemAddOns");
+      const hasNewCategoryPickers =
+        Array.isArray(data.categoryPickers) && data.categoryPickers.length > 0;
+      const isViewingCartTurn = hasOpenCartCall || serverState === "VIEWING_CART";
+      const cartMenuIds = new Set(useCartStore.getState().items.map((i) => i.menuItemId));
+
       if (data.customizationQueue) {
         let nextQueue = data.customizationQueue;
         const preCartItems = useCartStore.getState().items;
         const removedIds = new Set<string>();
-        for (const tc of data.toolCalls ?? []) {
+        for (const tc of toolCalls) {
           if (tc.name === "removeFromCart") {
             const found = preCartItems.find((i) => i.id === tc.args.cartItemId);
             if (found) removedIds.add(found.menuItemId);
@@ -1135,7 +1187,7 @@ const AFFIRMATIVE_GPS_REGEX =
             return true;
           });
         }
-        const modifyCalls = (data.toolCalls ?? []).filter(
+        const modifyCalls = toolCalls.filter(
           (tc): tc is Extract<typeof tc, { name: "modifyCartItemAddOns" }> =>
             tc.name === "modifyCartItemAddOns"
         );
@@ -1213,16 +1265,43 @@ const AFFIRMATIVE_GPS_REGEX =
             };
           });
         }
+        // Prevent stale already-in-cart or previous-category pizza cards from hijacking cart/browse turns!
+        const onlyStaleCards =
+          nextQueue.length > 0 && nextQueue.every((q) => preQueueIds.has(q.queueItemId));
+        if (
+          hasFilterMenuCall &&
+          !isViewingCartTurn &&
+          !hasAddToCartCall &&
+          !hasModifyAddOnsCall &&
+          onlyStaleCards
+        ) {
+          nextQueue = [];
+        } else if (isViewingCartTurn && nextQueue.length > 0) {
+          nextQueue = nextQueue.filter(
+            (q) => q.status === "completed" || !cartMenuIds.has(q.menuItemId)
+          );
+        }
         mascot.setCustomizationQueue(nextQueue);
         if (nextQueue.length > 0 && typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent(MASCOT_CLOSE_ITEM_EVENT));
+        }
+      } else if (preQueueSnapshot.length > 0) {
+        if (hasFilterMenuCall && !isViewingCartTurn && !hasAddToCartCall && !hasModifyAddOnsCall) {
+          mascot.setCustomizationQueue([]);
+        } else if (isViewingCartTurn) {
+          mascot.setCustomizationQueue(
+            preQueueSnapshot.filter(
+              (q) => q.status !== "completed" && !cartMenuIds.has(q.menuItemId)
+            )
+          );
         }
       }
       if (Array.isArray(data.categoryPickers)) {
         mascot.setCategoryPickers(data.categoryPickers);
       }
       if (data.workingMemory) mascot.setWorkingMemory(data.workingMemory);
-      if (data.checkoutFlow) {
+      const hasCheckoutExitSignal = hasFilterMenuCall || hasNewCategoryPickers;
+      if (data.checkoutFlow && !hasCheckoutExitSignal) {
         mascot.setCheckoutFlow(data.checkoutFlow);
         if (data.checkoutFlow.paymentMethod) {
           mascot.setPaymentMethod(data.checkoutFlow.paymentMethod);
@@ -1253,17 +1332,25 @@ const AFFIRMATIVE_GPS_REGEX =
         }
       }
       // Synchronous Event-2 stage switch BEFORE awaiting tool execution or TTS audio
-      const hasOpenCartCall = (data.toolCalls ?? []).some((t) => t.name === "openCart");
-      const hasCloseCartCall = (data.toolCalls ?? []).some((t) => t.name === "closeCart");
-      const hasClearCartCall = (data.toolCalls ?? []).some((t) => t.name === "clearCart");
       if (hasClearCartCall || hasCloseCartCall) {
         mascot.closeCartView();
         if (hasClearCartCall) {
           mascot.setShowCustomerForm(false);
           mascot.setShowSummaryCard(false);
         }
-      } else if (hasOpenCartCall || serverState === "VIEWING_CART") {
+      } else if (isViewingCartTurn) {
         mascot.openCartView();
+      } else if (hasFilterMenuCall || hasNewCategoryPickers) {
+        // Switching to browse a category or option picker must exit BOTH Cart and Checkout!
+        mascot.closeCartView();
+        mascot.setShowCustomerForm(false);
+        mascot.setShowSummaryCard(false);
+        mascot.setDryRunOrderNumber(null);
+        const curFlow = mascot.checkoutFlow ?? data.checkoutFlow;
+        if (curFlow?.inCheckout || curFlow?.hasSeenSummary) {
+          mascot.setCheckoutFlow({ ...curFlow, inCheckout: false, hasSeenSummary: false });
+        }
+        mascot.setMachineState("BROWSING");
       } else if (
         serverState === "CHECKOUT_TYPE" ||
         serverState === "COLLECT_CUSTOMER_INFO" ||
@@ -1306,6 +1393,8 @@ const AFFIRMATIVE_GPS_REGEX =
       const bridgeResult = await executeMascotToolCalls(data.toolCalls ?? [], {
         pathname: pathname || "/",
         navigate: (url) => router.push(url),
+        onFilterMenuInline: optionsRef.current?.onFilterMenuInline,
+        onOpenItemInline: optionsRef.current?.onOpenItemInline,
       });
 
       if (bridgeResult.orderResult) {
@@ -1396,9 +1485,8 @@ const AFFIRMATIVE_GPS_REGEX =
         history: mascot.history.slice(-12),
         cartSnapshot: cartItemsToMascotSnapshot(cartItems),
         ...(mascot.confirmationToken ? { confirmationToken: mascot.confirmationToken } : {}),
-        ...(mascot.customizationQueue.length > 0
-          ? { customizationQueue: mascot.customizationQueue }
-          : {}),
+        // Always send customizationQueue (even when []) so server part1SessionMemory never revives dismissed cards!
+        customizationQueue: mascot.customizationQueue,
         ...(mascot.categoryPickers.length > 0
           ? { categoryPickers: mascot.categoryPickers }
           : {}),
@@ -1588,9 +1676,24 @@ const AFFIRMATIVE_GPS_REGEX =
             ) {
               return;
             }
+            const chunkIndex = receivedAudioChunks;
             receivedAudioChunks += 1;
             const mime = typeof ev.mimeType === "string" ? ev.mimeType : "audio/mpeg";
             const audioBlob = decodeBase64ToBlob(ev.base64, mime);
+            const rawChunks = chatReplyHindi ? splitTextForPipelinedTTS(chatReplyHindi) : [];
+            const ttsChunks =
+              !chatReplyHindi ||
+              chatReplyHindi.length <= SINGLE_CLIP_TTS_MAX_CHARS ||
+              (rawChunks[0]?.length ?? 0) < 18
+                ? chatReplyHindi
+                  ? [chatReplyHindi]
+                  : []
+                : rawChunks;
+            const chunkSpeechText =
+              (typeof ev.text === "string" && ev.text.trim()) ||
+              ttsChunks[chunkIndex] ||
+              chatReplyHindi ||
+              undefined;
             audioPlaybackChain = audioPlaybackChain.then(async () => {
               if (
                 vtAbort.signal.aborted ||
@@ -1599,7 +1702,7 @@ const AFFIRMATIVE_GPS_REGEX =
               ) {
                 return;
               }
-              await playBlobWithLipSync(audioBlob, vtAbort.signal, genId);
+              await playBlobWithLipSync(audioBlob, vtAbort.signal, genId, chunkSpeechText);
             });
             return;
           }
@@ -1918,26 +2021,31 @@ const AFFIRMATIVE_GPS_REGEX =
     await startLiveVoice();
   }, [bumpInactivityTimer, primeAudioElement, startLiveVoice, stopLiveVoice, unlockAudioContext]);
 
-  const openMascot = useCallback(() => {
-    primeAudioElement();
-    void unlockAudioContext();
-    const mascot = useMascotStore.getState();
-    mascot.hydrateSavedName();
-    mascot.setOpen(true);
-    mascot.setError(null, null);
-    void loadDynamicInitialChips();
-    bumpInactivityTimer();
+  const openMascot = useCallback(
+    (openOpts?: { skipGreetingSpeech?: boolean }) => {
+      primeAudioElement();
+      void unlockAudioContext();
+      const mascot = useMascotStore.getState();
+      mascot.hydrateSavedName();
+      mascot.setOpen(true);
+      mascot.setError(null, null);
+      void loadDynamicInitialChips();
+      bumpInactivityTimer();
 
-    if (!mascot.hasGreeted) {
-      const greeting = buildInitialGreetingHindi(
-        useMascotStore.getState().savedName
-      );
-      mascot.setHasGreeted(true);
-      mascot.setMood("greeting");
-      mascot.setMascotReply(greeting);
-      void speakHindi(greeting);
-    }
-  }, [bumpInactivityTimer, loadDynamicInitialChips, primeAudioElement, speakHindi, unlockAudioContext]);
+      if (!mascot.hasGreeted) {
+        const greeting = buildInitialGreetingHindi(
+          useMascotStore.getState().savedName
+        );
+        mascot.setHasGreeted(true);
+        mascot.setMood("greeting");
+        mascot.setMascotReply(greeting);
+        if (!openOpts?.skipGreetingSpeech) {
+          void speakHindi(greeting);
+        }
+      }
+    },
+    [bumpInactivityTimer, loadDynamicInitialChips, primeAudioElement, speakHindi, unlockAudioContext]
+  );
 
   const sleepMascot = useCallback(
     async (withGoodbye = true) => {
@@ -2151,6 +2259,8 @@ const AFFIRMATIVE_GPS_REGEX =
   return {
     audioRef,
     mouthOpen,
+    viseme,
+    jawScale,
     getTtsLevel,
     getTtsBands,
     getMicLevel,
@@ -2171,5 +2281,6 @@ const AFFIRMATIVE_GPS_REGEX =
     handleConfirmOrder,
     handleRetryLastTurn,
     runChatTurn,
+    speakHindi,
   };
 }

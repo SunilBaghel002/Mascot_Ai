@@ -244,10 +244,10 @@ export function evaluateDeterministicCheckout(params: {
     return null;
   }
 
-  // Step-back escape hatch ("ruko, pehle kuch aur add karna hai")
+  // Step-back escape hatch ("ruko, pehle kuch aur add karna hai" OR "burger dikhao / add burger")
   if (
     flow.inCheckout &&
-    /(?:pehle\s+kuch\s+aur|aur\s+add\s+karna|ruk(?:o|iye)\s*,?\s*(?:ek|aur|pehle)|back\s+to\s+menu|पहले\s+कुछ\s+और|और\s+ऐड\s+करना)/i.test(
+    /(?:pehle\s+kuch\s+aur|aur\s+add\s+karna|ruk(?:o|iye)\s*,?\s*(?:ek|aur|pehle)|back\s+to\s+menu|पहले\s+कुछ\s+और|और\s+ऐड\s+करना|(?:burger|pizza|momo|fries|drink|cold\s*drink|coke|shake|coffee|pasta|wrap|roll|sandwich|garlic\s*bread|dessert|brownie|ice\s*cream|बर्गर|पिज़्ज़ा|पिज्जा|मोमो|फ्राइज़|कोल्ड\s*ड्रिंक|पास्ता|रैप|रोल|सैंडविच|डेज़र्ट).{0,25}(?:dikha|show|add|order|chahiye|bhi|de\s*do|दिखा|ऐड|ऑर्डर|चाहिए|भी)|(?:dikha|show|add|order)\s+(?:me\s+|some\s+|a\s+|one\s+|1\s+|ek\s+)?(?:burger|pizza|momo|fries|drink|cold\s*drink|coke|shake|coffee|pasta|wrap|roll|sandwich|garlic\s*bread|dessert|brownie|ice\s*cream|बर्गर|पिज़्ज़ा|पिज्जा|मोमो|फ्राइज़|कोल्ड\s*ड्रिंक|पास्ता|रैप|रोल|सैंडविच|डेज़र्ट))/i.test(
       transcript
     )
   ) {

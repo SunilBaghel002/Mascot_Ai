@@ -1,8 +1,9 @@
 "use client";
+
 import Header from "@/components/layout/Header";
 import Footer from "@/components/layout/Footer";
 import StickyCartBar from "@/components/cart/StickyCartBar";
-import Mascot3DWidget from "@/components/mascot/Mascot3DWidget";
+import MascotWidget from "@/components/mascot/MascotWidget";
 
 export default function StoreLayout({
   children,
@@ -17,7 +18,7 @@ export default function StoreLayout({
       </main>
       <Footer />
       <StickyCartBar />
-      <Mascot3DWidget />
+      <MascotWidget />
     </>
   );
 }

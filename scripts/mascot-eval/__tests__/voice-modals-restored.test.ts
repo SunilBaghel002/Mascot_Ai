@@ -255,23 +255,24 @@ async function main() {
   );
   console.log("  ✅ 6. clearCart & closeCart collapse stage cleanly to 'none'");
 
-  // 7. Architectural & Typing-Guard Audit across UI files
-  const widgetSrc = fs.readFileSync(path.resolve("components/mascot/Mascot3DWidget.tsx"), "utf8");
+  // 7. Architectural & Typing-Guard Audit across Bunny UI files
+  const widgetSrc = fs.readFileSync(path.resolve("components/mascot/MascotVoiceModals.tsx"), "utf8");
+  const overlaySrc = fs.readFileSync(path.resolve("components/mascot/MascotOverlay.tsx"), "utf8");
   const cartSrc = fs.readFileSync(path.resolve("components/mascot/VoiceCartOverlay.tsx"), "utf8");
   const detailsSrc = fs.readFileSync(path.resolve("components/mascot/VoiceCheckoutDetailsOverlay.tsx"), "utf8");
   const sessionSrc = fs.readFileSync(path.resolve("lib/mascot-bridge/useMascotSession.ts"), "utf8");
 
-  assert.ok(widgetSrc.includes("resolveNextActiveStage"), "Widget must use pure resolveNextActiveStage");
-  assert.ok(widgetSrc.includes("VoiceCartOverlay"), "Widget must mount VoiceCartOverlay");
-  assert.ok(widgetSrc.includes("VoiceCheckoutDetailsOverlay"), "Widget must mount VoiceCheckoutDetailsOverlay");
-  assert.ok(widgetSrc.includes("z-[60]") && widgetSrc.includes("z-[65]") && widgetSrc.includes("z-[70]"), "Must preserve z-[60]/z-[65]/z-[70] stack");
-  assert.ok(widgetSrc.includes("md:right-[240px]"), "Desktop stage must clear 3D mascot by 240px");
-  assert.ok(!widgetSrc.includes("MascotChatHistory"), "Pure 3D mascot must remain chatless!");
+  assert.ok(widgetSrc.includes("resolveNextActiveStage"), "MascotVoiceModals must use pure resolveNextActiveStage");
+  assert.ok(widgetSrc.includes("VoiceCartOverlay"), "MascotVoiceModals must mount VoiceCartOverlay");
+  assert.ok(widgetSrc.includes("VoiceCheckoutDetailsOverlay"), "MascotVoiceModals must mount VoiceCheckoutDetailsOverlay");
+  assert.ok(widgetSrc.includes("z-[80]") && widgetSrc.includes("z-[85]") && overlaySrc.includes("z-[90]"), "Must preserve z-[80]/z-[85]/z-[90] stack");
+  assert.ok(widgetSrc.includes("md:right-[420px]"), "Desktop stage must clear 380px Bunny chat drawer by 420px");
+  assert.ok(overlaySrc.includes("MascotChatHistory"), "Bunny MascotOverlay must support chat drawer history");
   assert.ok(cartSrc.includes("Proceed to Checkout") && cartSrc.includes("Clear Cart"), "Cart modal must offer Clear Cart & Proceed to Checkout");
   assert.ok(detailsSrc.includes("GPS Location Captured") && detailsSrc.includes("Detect My Location"), "Checkout modal must show GPS status & detect button");
   assert.ok(detailsSrc.includes("onFieldFocusChange"), "Checkout modal must wire typing guard focus/blur callbacks");
   assert.ok(sessionSrc.includes("setTypingFieldActive") && sessionSrc.includes("typingFieldActiveRef"), "useMascotSession must guard keyboard clacks while typing");
-  console.log("  ✅ 7. Architectural layering (z-[60]/z-[65]/z-[70]), zero-chat 3D mascot, and typing guard verified");
+  console.log("  ✅ 7. Architectural layering (z-[80]/z-[85]/z-[90]), Bunny chat drawer, and typing guard verified");
 
   console.log("\nALL 7 VOICE MODAL RESTORATION CHECKS PASSED!\n");
   process.exit(0);
